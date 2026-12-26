@@ -60,7 +60,7 @@ export async function createStretchNode(ctx, { numChannels = 2, initialRatio = 1
     const onMsg = (e) => {
       if (e.data?.type === 'ready') {
         node.port.removeEventListener('message', onMsg);
-        resolve({ startDelaySamples: e.data.startDelaySamples });
+        resolve({ startDelaySamples: e.data.startDelaySamples, latencySamples: e.data.latencySamples || 0 });
       } else if (e.data?.type === 'error') {
         node.port.removeEventListener('message', onMsg);
         reject(new Error(e.data.message || 'rubberband worklet init failed'));
@@ -82,6 +82,12 @@ export async function createStretchNode(ctx, { numChannels = 2, initialRatio = 1
 export function setStretchTempo(node, ratio) {
   if (!node || !Number.isFinite(ratio) || ratio <= 0) return;
   node.port.postMessage({ type: 'tempo', ratio });
+}
+
+// Queue pitch-scale changes at AudioContext times: [{ time, ratio }] sorted by time.
+export function scheduleStretchTempo(node, changes) {
+  if (!node || !changes || !changes.length) return;
+  node.port.postMessage({ type: 'tempoAt', changes });
 }
 
 export function resetStretch(node) {

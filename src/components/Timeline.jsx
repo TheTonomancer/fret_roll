@@ -1,9 +1,10 @@
 import { useRef, useState, useEffect, useLayoutEffect, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
   NUM_STRINGS, NUM_FRETS, NUM_BARS, SUBDIVISIONS,
   CELL_WIDTH
 } from '../utils/constants';
-import { getNoteName, playNote } from '../utils/audio';
+import { getNoteLabel, playNote, getAudioContext, getMasterOut } from '../utils/audio';
 import {
   TOTAL_PITCH_ROWS, PITCH_LIST, noteToPitchRow, pitchRowToMidi, midiToPitchRow,
   midiToNoteName, getMidiNote, closestComboForPitch, pitchRowCombos, getComboForPosition
@@ -11,9 +12,11 @@ import {
 import { totalColumns, barStartBeats, beatToBar, beatLabel, isBarStart, remapNotes, beatToX as beatToXUtil, xToBeat as xToBeatUtil, gridTotalWidth, colWidth, durationToWidth as durationToWidthUtil, timeToBeat } from '../utils/barLayout';
 import { matchesWheelHotkey } from '../utils/hotkeys';
 import { createAutoPan } from '../utils/autoPan';
+import { onsetTimes } from '../utils/beatDetect';
+import { prepareScrub, scrubTarget, scrubStop, scrubHold } from '../utils/scrubVoice';
+import PitchHeat from './PitchHeat';
+import { clipSpans, clipBeatToTime, clipTimeToBeat, linearMap } from '../utils/audioClips';
 
-const TOTAL_FRETS_PER_STRING = NUM_FRETS + 1;
-const totalRows = TOTAL_PITCH_ROWS;
 const BASE_ROW_HEIGHT = 20; // pixels per pitch row at 1x vertical zoom
 export const VERTICAL_ZOOM_MIN = 0.4;
 export const VERTICAL_ZOOM_MAX = 4;
@@ -29,9 +32,7 @@ export default function Timeline({
   loopStart, loopEnd, setLoopStart, setLoopEnd, loop, setLoop,
   selectedNotes, setSelectedNotes, stringColors, getNoteColor,
   hoveredNote, setHoveredNote,
-  chordRoot, setChordRoot,
   verticalScroll, setVerticalScroll,
-  machineGunMode = false,
   defaultVelocity = 0.8,
   noteDuration = 1,
   setNoteDuration,
@@ -43,6 +44,8 @@ export default function Timeline({
   hoverPreviewPiano = false,
   hoverPreviewNotes = false,
   hoverVolume = 0.3,
+  previewInstrument,
+  previewVolume = 1,
   tupletLines = { visible: true, opacity: 0.35 },
   onTimelineHover,
   markers = [],
@@ -50,9 +53,9 @@ export default function Timeline({
   onUpdateMarker,
   onDeleteMarker,
   onResizeDuration,
-  chordPreview,
   autoScroll,
   audioTracks = [],
+  selectedClips = new Set(), setSelectedClips = () => {}, onUpdateClips = () => {}, onUpdateSyncPoints = () => {}, tempoMap = null, onAddSyncPointAt = null, onAuditionNotes = null, pitchHeats = null,
   bpm = 120,
   timeSignature = [4, 4],
   bodyRefExternal,
@@ -61,7 +64,15 @@ export default function Timeline({
   swing,
   swungDisplay,
   activeInstanceScheme = null,
+  phantomEditing = false,
+  onCopyToPhantom = null,
+  armedTemplate = false,
+  onStampTemplate = null,
+  onPreviewTemplate = null,
+  onGrowBars,
 }) {
+  const totalRows = TOTAL_PITCH_ROWS; // live: follows the tuning
+  const previewRef = useRef({}); previewRef.current = { inst: previewInstrument, vol: previewVolume };
   const bodyRef = useRef(null);
   const headerRef = useRef(null);
   const [headerScrollLeft, setHeaderScrollLeft] = useState(0);
@@ -97,6 +108,8 @@ export default function Timeline({
 
   // Edge auto-pan during drags — see src/utils/autoPan.js
   const autoPan = useRef(createAutoPan(() => bodyRef.current)).current;
+  // Scrubbing scrolls sideways only, at a gentler pace
+  const scrubPan = useRef(createAutoPan(() => bodyRef.current, { horizontalOnly: true, max: 18 })).current;
 
   // Imperatively move playhead every frame during playback so it stays in sync with audio
   // even when the expensive timeline DOM is slow to re-render at high zoom-out.
@@ -128,34 +141,37 @@ export default function Timeline({
   // Track K key for cursor-only mode (deselect + place cursor, no note input)
   useEffect(() => {
     const getKey = () => (hotkeysRef.current?.cursorMode?.key || 'k').toLowerCase();
-    const down = (e) => { if (e.key.toLowerCase() === getKey()) { cursorModeRef.current = true; setCursorMode(true); } };
-    const up = (e) => { if (e.key.toLowerCase() === getKey()) { cursorModeRef.current = false; setCursorMode(false); } };
+    const setMode = (on) => { cursorModeRef.current = on; setCursorMode(on); };
+    const typing = (e) => /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || '') || e.target?.isContentEditable;
+    // Not with Cmd/Ctrl/Alt: the browser never sends the key-up for those combos, which left the mode stuck on.
+    const down = (e) => { if (e.key.toLowerCase() === getKey() && !e.metaKey && !e.ctrlKey && !e.altKey && !typing(e)) setMode(true); };
+    const up = (e) => { if (e.key.toLowerCase() === getKey()) setMode(false); };
+    const reset = () => setMode(false);
+    const vis = () => { if (document.hidden) reset(); };
     document.addEventListener('keydown', down);
     document.addEventListener('keyup', up);
-    return () => { document.removeEventListener('keydown', down); document.removeEventListener('keyup', up); };
+    window.addEventListener('blur', reset);
+    document.addEventListener('visibilitychange', vis);
+    return () => {
+      document.removeEventListener('keydown', down); document.removeEventListener('keyup', up);
+      window.removeEventListener('blur', reset); document.removeEventListener('visibilitychange', vis);
+    };
   }, []);
 
   const handleClick = useCallback((e) => {
     if (playing) return;
     if (draggingRef.current || noteDragRef.current) return;
     if (marqueeDidDragRef.current) { marqueeDidDragRef.current = false; return; }
-    if (machineGunMode) return;
-
     // K held: cursor-only mode — deselect and place cursor
     if (cursorModeRef.current) {
       if (!e.shiftKey) setSelectedNotes(new Set());
       const rect = bodyRef.current.getBoundingClientRect();
       const x = e.clientX - rect.left + bodyRef.current.scrollLeft;
-      let beat;
-      if (freeMode) {
-        beat = xToBeat(x, barSubdivisions, cellWidth, false);
-      } else {
-        const rawBeat = xToBeat(x, barSubdivisions, cellWidth, false);
-        beat = Math.round(rawBeat / snapUnit) * snapUnit;
-      }
+      const rawBeat = xToBeat(x, barSubdivisions, cellWidth, false);
+      const beat = freeMode ? rawBeat : Math.round(rawBeat / snapUnit) * snapUnit;
       if (beat >= 0 && beat < totalCols) setSelectedBeat(beat);
     }
-  }, [setSelectedBeat, setSelectedNotes, playing, freeMode, cellWidth, snapUnit, machineGunMode, totalCols, barSubdivisions]);
+  }, [setSelectedBeat, setSelectedNotes, playing, freeMode, cellWidth, snapUnit, totalCols, barSubdivisions]);
 
   const handleNoteClick = useCallback((e, noteIndex) => {
     if (e.shiftKey) {
@@ -239,6 +255,8 @@ export default function Timeline({
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
+    window.addEventListener('blur', handleMouseUp);
+    window.addEventListener('contextmenu', noMenu, true);
   }, [notes, setNotesDrag, saveSnapshot, commitDrag, selectedNotes, freeMode, snapUnit, onResizeDuration, autoPan, barSubdivisions, cellWidth, totalCols]);
 
   // Resize from the left edge: moves start beat right/left while keeping the end fixed.
@@ -310,22 +328,29 @@ export default function Timeline({
   }, [notes, setNotesDrag, saveSnapshot, commitDrag, selectedNotes, freeMode, snapUnit, barSubdivisions, cellWidth, autoPan]);
 
   const rightDragEraseRef = useRef(false);
+  const [phantomMenu, setPhantomMenu] = useState(null); // { x, y, idx: [note indices] }
+  useEffect(() => {
+    if (!phantomMenu) return undefined;
+    const close = () => setPhantomMenu(null);
+    const key = (e) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('mousedown', close); window.addEventListener('keydown', key); window.addEventListener('blur', close);
+    return () => { window.removeEventListener('mousedown', close); window.removeEventListener('keydown', key); window.removeEventListener('blur', close); };
+  }, [phantomMenu]);
   const handleNoteContextMenu = useCallback((e, noteIndex) => {
     e.preventDefault();
     e.stopPropagation();
+    // Ctrl + right-click: options for the selection (copy to the phantom track) instead of deleting
+    if ((e.ctrlKey || e.metaKey) && onCopyToPhantom && !phantomEditing) {
+      rightDragEraseRef.current = false;
+      const idx = selectedNotes.has(noteIndex) ? [...selectedNotes] : [noteIndex];
+      setPhantomMenu({ x: e.clientX, y: e.clientY, idx });
+      return;
+    }
     // The right-click-drag eraser already handled deletion on mousedown
     if (rightDragEraseRef.current) { rightDragEraseRef.current = false; return; }
     setNotes(prev => prev.filter((_, i) => i !== noteIndex));
-    setSelectedNotes(prev => {
-      if (!prev.has(noteIndex)) return prev;
-      const next = new Set();
-      prev.forEach(i => {
-        if (i < noteIndex) next.add(i);
-        else if (i > noteIndex) next.add(i - 1);
-      });
-      return next;
-    });
-  }, [setNotes, setSelectedNotes]);
+    setSelectedNotes(new Set());
+  }, [setNotes, setSelectedNotes, onCopyToPhantom, phantomEditing, selectedNotes]);
 
   const handleNoteDragStart = useCallback((e, noteIndex) => {
     if (e.shiftKey || e.button !== 0) return;
@@ -356,6 +381,7 @@ export default function Timeline({
       lastSoundFret: note.fret,
       lastDeltaBeat: 0,
       lastDeltaRow: 0,
+      grabBeat: note.beat + Math.max(0, e.clientX - (e.currentTarget?.getBoundingClientRect?.().left ?? e.clientX)) / colWidth(beatToBar(note.beat, barSubdivisions).barIndex, barSubdivisions, cellWidth),
       gridTop,
       didMove: false,
     };
@@ -384,7 +410,9 @@ export default function Timeline({
 
       const anchorBarIdx = beatToBar(d.startBeat, barSubdivisions).barIndex;
       const anchorCw = colWidth(anchorBarIdx, barSubdivisions, cellWidth);
-      const deltaBeat = dx / anchorCw;
+      let deltaBeat = dx / anchorCw;
+      // Snappy move: the note jumps only when the cursor enters another grid cell.
+      if (!isFree) deltaBeat = (Math.floor((d.grabBeat + deltaBeat) / snapUnit + 1e-9) - Math.floor(d.grabBeat / snapUnit + 1e-9)) * snapUnit;
 
       const scrollTop = bodyRef.current.scrollTop;
       const mouseY = clientY - d.gridTop + scrollTop;
@@ -397,7 +425,7 @@ export default function Timeline({
       const anchorNewMidi = pitchRowToMidi(anchorNewPitchRow);
       const combo = closestComboForPitch(anchorNewMidi, d.startStringIndex);
       if (combo && (combo.stringIndex !== d.lastSoundString || combo.fret !== d.lastSoundFret)) {
-        playNote(combo.stringIndex, combo.fret, 0.2);
+        playNote(combo.stringIndex, combo.fret, 0.2, 0.8, previewRef.current.inst, previewRef.current.vol);
         d.lastSoundString = combo.stringIndex;
         d.lastSoundFret = combo.fret;
       }
@@ -466,6 +494,8 @@ export default function Timeline({
           setPosition(smartCombo.position);
         }
       }
+      // Plain click (no drag): select just this note, cancelling other selections.
+      if (d && !d.didMove) setSelectedNotes(new Set([noteIndex]));
       setDragPreview(null);
       noteDragRef.current = null;
       window.removeEventListener('mousemove', handleMouseMove);
@@ -474,7 +504,156 @@ export default function Timeline({
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
-  }, [notes, setNotes, selectedNotes, freeMode, rowHeight, position, setPosition]);
+  }, [notes, setNotes, setSelectedNotes, selectedNotes, freeMode, rowHeight, position, setPosition]);
+
+  // ---- Scrubbing: dragging the playhead plays the recording under it, tape style (see
+  // utils/scrubVoice.js): the sound follows the pointer's speed and direction smoothly. ----
+  const scrubTo = (beat) => {
+    audioTracks.forEach(at => {
+      const buf = at.audioBuffer;
+      if (!buf) return;
+      const m = mapFor(at);
+      const clip = at.muted ? null : (at.clips || []).find(c => beat >= c.start && beat <= clipTimeToBeat(c, c.srcEnd, m));
+      scrubTarget(buf, clip ? clipBeatToTime(clip, beat, m) : null, at.volume ?? 1);
+    });
+  };
+  const scrubEnd = () => audioTracks.forEach(at => { if (at.audioBuffer) { scrubHold(at.audioBuffer, false); scrubStop(at.audioBuffer); } });
+  const scrubHoldAll = (on) => audioTracks.forEach(at => { if (at.audioBuffer) scrubHold(at.audioBuffer, on); });
+
+  // Alt + Space: sound whatever is at the playhead (notes once, audio for as long as the keys are held).
+  // Alt + Space + drag: the timeline moves under a playhead that stays where it is on screen,
+  // and you keep hearing what is under it.
+  const altSpaceRef = useRef(false);
+  const audioTracksRef = useRef(audioTracks);
+  audioTracksRef.current = audioTracks;
+  const mapForRef = useRef(null);
+  const selectedBeatLive = useRef(selectedBeat);
+  selectedBeatLive.current = selectedBeat;
+  const auditionRef = useRef(null);
+  auditionRef.current = { onAuditionNotes, playing };
+  useEffect(() => {
+    const isTyping = (e) => e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT');
+    const stop = () => {
+      if (!altSpaceRef.current) return;
+      altSpaceRef.current = false;
+      document.body.classList.remove('altspace-held');
+      audioTracksRef.current.forEach(at => { if (at.audioBuffer) { scrubHold(at.audioBuffer, false); scrubStop(at.audioBuffer); } });
+    };
+    const down = (e) => {
+      if (e.code !== 'Space' || !e.altKey || isTyping(e)) return;
+      e.preventDefault();
+      if (e.repeat || altSpaceRef.current || auditionRef.current.playing) return;
+      altSpaceRef.current = true;
+      document.body.classList.add('altspace-held');
+      const beat = selectedBeatLive.current;
+      auditionRef.current.onAuditionNotes?.(beat);
+      audioTracksRef.current.forEach(at => {
+        if (!at.audioBuffer) return;
+        prepareScrub(at.audioBuffer);
+        const m = mapForRef.current(at);
+        const clip = at.muted ? null : (at.clips || []).find(c => beat >= c.start && beat <= clipTimeToBeat(c, c.srcEnd, m));
+        scrubTarget(at.audioBuffer, clip ? clipBeatToTime(clip, beat, m) : null, at.volume ?? 1);
+        scrubHold(at.audioBuffer, true);
+      });
+    };
+    const up = (e) => { if (e.code === 'Space' || e.key === 'Alt') stop(); };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    window.addEventListener('blur', stop);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+      window.removeEventListener('blur', stop);
+      stop();
+    };
+  }, []);
+
+  const startContentDrag = (e) => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const startClientX = e.clientX;
+    // The playhead keeps its place on screen for the whole drag. If it is scrolled out of view, bring
+    // it to the middle first (its beat does not change).
+    const headX = beatToX(selectedBeatLive.current, barSubdivisions, cellWidth);
+    if (headX < body.scrollLeft + 8 || headX > body.scrollLeft + body.clientWidth - 8) {
+      body.scrollLeft = Math.max(0, headX - body.clientWidth / 2);
+    }
+    const startScroll = body.scrollLeft;
+    const playX = Math.max(0, Math.min(body.clientWidth - 1, headX - startScroll));
+    const go = (clientX) => {
+      const maxScroll = Math.max(0, body.scrollWidth - body.clientWidth);
+      body.scrollLeft = Math.max(0, Math.min(maxScroll, startScroll - (clientX - startClientX)));
+      const beat = Math.max(0, Math.min(totalCols - 1, xToBeat(playX + body.scrollLeft, barSubdivisions, cellWidth, false)));
+      // pin the playhead line to its place on screen right now (state updates lag a frame behind the scroll)
+      const line = body.querySelector('.playhead');
+      if (line) line.style.left = `${playX + body.scrollLeft}px`;
+      setSelectedBeat(beat);
+      scrubTo(beat);
+      scrubHoldAll(true);
+    };
+    const onMove = (me) => go(me.clientX);
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      // the click that follows this release must not drop the playhead at the pointer
+      const eat = (ce) => { ce.stopPropagation(); ce.preventDefault(); window.removeEventListener('click', eat, true); };
+      window.addEventListener('click', eat, true);
+      setTimeout(() => window.removeEventListener('click', eat, true), 0);
+      // keep sounding if the keys are still down, otherwise stop
+      if (!altSpaceRef.current) scrubEnd();
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const scrubPrepare = () => audioTracks.forEach(at => { if (at.audioBuffer) prepareScrub(at.audioBuffer); });
+  // Warm the scrub voices shortly after audio appears so the first drag already has sound.
+  const audioBufferKey = audioTracks.map(a => (a.audioBuffer ? a.trackId : '')).join(',');
+  useEffect(() => {
+    if (!audioBufferKey.replace(/,/g, '')) return;
+    const t = setTimeout(() => scrubPrepare(), 800);
+    return () => clearTimeout(t);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audioBufferKey]);
+
+  // Drag the playhead from a pointer: moves it freely (no grid snap when there is audio) and scrubs.
+  const startScrubDrag = (e, rectEl) => {
+    const rectOf = () => (rectEl || headerRef.current).getBoundingClientRect();
+    const hasAudio = audioTracks.some(a => a.audioBuffer);
+    // A click snaps to the grid (unless free mode is on); once the pointer is dragged the playhead moves
+    // freely so the recording can be scrubbed smoothly.
+    let moved = false;
+    const beatAt = (clientX) => {
+      if (Math.abs(clientX - e.clientX) > 3) moved = true;
+      const px = clientX - rectOf().left + (bodyRef.current ? bodyRef.current.scrollLeft : 0);
+      const raw = xToBeat(px, barSubdivisions, cellWidth, false);
+      const snapIt = !freeMode && (!hasAudio || !moved);
+      const b = snapIt ? Math.round(raw / snapUnit) * snapUnit : raw;
+      return Math.max(0, Math.min(totalCols - 1, b));
+    };
+    if (hasAudio) scrubPrepare();
+    const go = (clientX) => {
+      const b = beatAt(clientX);
+      setSelectedBeat(b);
+      if (hasAudio && !playing) scrubTo(b);
+    };
+    go(e.clientX);
+    // Past the edge of the timeline (or the window) the view keeps scrolling and the playhead
+    // follows, even when the pointer is held still.
+    scrubPan.start(e.clientX, e.clientY, (cx) => go(cx));
+    const onMove = (me) => { scrubPan.update(me.clientX, me.clientY); go(me.clientX); };
+    const onUp = () => {
+      scrubPan.stop();
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      scrubEnd();
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startScrubDragRef = useRef(null);
+  startScrubDragRef.current = startScrubDrag;
 
   // Loop region drag on header
   const handleHeaderMouseDown = useCallback((e) => {
@@ -495,7 +674,9 @@ export default function Timeline({
     const loopLeftX = beatToX(loopStart, barSubdivisions, cellWidth);
     const loopRightX = beatToX(loopEnd, barSubdivisions, cellWidth);
 
-    if (loop) {
+    const regionSet = loop || loopStart > 0 || loopEnd < totalCols; // an inactive region stays editable
+    const keepOff = !loop;
+    if (regionSet) {
       const isNearLeft = Math.abs(x - loopLeftX) < edgeThreshold;
       const isNearRight = Math.abs(x - loopRightX) < edgeThreshold;
       const isInside = x > loopLeftX + edgeThreshold && x < loopRightX - edgeThreshold;
@@ -506,25 +687,29 @@ export default function Timeline({
         loopDragRef.current = { mode: 'right', fixedStart: loopStart };
       } else if (isInside) {
         loopDragRef.current = { mode: 'move', startX: x, origStart: loopStart, origEnd: loopEnd, loopLen: loopEnd - loopStart, didMove: false };
+      } else if (keepOff) {
+        // inactive region: drags outside it scrub the playhead as usual
+        e.preventDefault();
+        startScrubDragRef.current(e);
+        return;
       } else {
         const startCol = snapBeat(xToBeat(x, barSubdivisions, cellWidth, false));
         if (startCol < 0 || startCol >= totalCols) return;
+        // A plain click only places the playhead; the region is redrawn once dragging starts.
         loopDragRef.current = { mode: 'new', startCol, didMove: false };
-        setLoopStart(startCol);
-        setLoopEnd(startCol + snap);
       }
     } else {
-      const startCol = snapBeat(xToBeat(x, barSubdivisions, cellWidth, false));
-      if (startCol < 0 || startCol >= totalCols) return;
-      loopDragRef.current = { mode: 'new', startCol, didMove: false };
-      setLoopStart(startCol);
-      setLoopEnd(startCol + snap);
+      // Loop is off: the header places / scrubs the playhead (with sound when there is audio).
+      e.preventDefault();
+      startScrubDragRef.current(e);
+      return;
     }
 
     e.preventDefault();
 
     const handleMouseMove = (moveE) => {
       if (!loopDragRef.current) return;
+      if (!loopDragRef.current.didMove && Math.abs(moveE.clientX - e.clientX) < 3) return; // still a click
       const mx = moveE.clientX - rect.left + (bodyRef.current ? bodyRef.current.scrollLeft : scrollLeft);
       const rawCol = xToBeat(mx, barSubdivisions, cellWidth, false);
       const col = Math.max(0, Math.min(totalCols, snapBeat(rawCol)));
@@ -535,10 +720,10 @@ export default function Timeline({
         const newStart = Math.min(col, d.fixedEnd - snap);
         setLoopStart(newStart);
         setSelectedBeat(newStart);
-        setLoop(true);
+        if (!keepOff) setLoop(true);
       } else if (d.mode === 'right') {
         setLoopEnd(Math.max(col, d.fixedStart + snap));
-        setLoop(true);
+        if (!keepOff) setLoop(true);
       } else if (d.mode === 'move') {
         const rawStart = xToBeat(beatToX(d.origStart, barSubdivisions, cellWidth) + (mx - d.startX), barSubdivisions, cellWidth, false);
         const snappedStart = snapBeat(rawStart);
@@ -567,17 +752,14 @@ export default function Timeline({
     const handleMouseUp = (upE) => {
       const d = loopDragRef.current;
       if (d) {
-        if (d.mode === 'new' && !d.didMove) {
+        if (!d.didMove) {
+          // A plain click anywhere on the header (inside the loop, on its edges or outside) only places the playhead.
           const ux = upE.clientX - rect.left + (bodyRef.current ? bodyRef.current.scrollLeft : scrollLeft);
           const rawBeat = xToBeat(ux, barSubdivisions, cellWidth, false);
           const beat = free ? rawBeat : snapBeat(rawBeat);
           setSelectedBeat(Math.max(0, Math.min(totalCols - 1, beat)));
-          setLoop(false);
         } else if (d.mode === 'new' && d.didMove) {
-          setLoop(true);
           setSelectedBeat(Math.min(d.startCol, d.lastCol));
-        } else if (d.mode === 'move' && !d.didMove) {
-          setLoop(false);
         }
       }
       loopDragRef.current = null;
@@ -589,12 +771,243 @@ export default function Timeline({
     window.addEventListener('mouseup', handleMouseUp);
   }, [setLoopStart, setLoopEnd, setLoop, setSelectedBeat, loop, loopStart, loopEnd, cellWidth, totalCols, barSubdivisions, freeMode, snapUnit]);
 
-  // Machine gun: convert mouse Y to string+fret
-  // Marquee selection / machine gun on grid background
+  // ---- Audio clip interaction (active audio track) ----
+  const activeAudio = audioTracks.find(a => a.isActive) || null;
+  const clipSecPerBeat = (at) => 1 / timeToBeat(1, at.originalBpm || bpm, timeSignature[1]);
+  // Beat <-> audio-time map for a track: the project tempo map when a recording drives the grid,
+  // otherwise the track's own constant import tempo.
+  const mapFor = (at) => (tempoMap && tempoMap.active ? tempoMap : linearMap(clipSecPerBeat(at)));
+  mapForRef.current = mapFor;
+  const clipPointerBeat = (clientX) => {
+    const r = bodyRef.current.getBoundingClientRect();
+    return xToBeat(clientX - r.left + bodyRef.current.scrollLeft, barSubdivisions, cellWidth, false);
+  };
+  const clipSnap = (b) => (freeMode ? b : Math.round(b / snapUnit) * snapUnit);
+
+  const handleClipMouseDown = (e, at, clip) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    if (e.shiftKey) {
+      setSelectedClips(prev => {
+        const next = new Set(prev);
+        if (next.has(clip.id)) next.delete(clip.id); else next.add(clip.id);
+        return next;
+      });
+      return;
+    }
+    const wasSelected = selectedClips.has(clip.id);
+    let ids = wasSelected ? new Set(selectedClips) : new Set([clip.id]);
+    if (!wasSelected) setSelectedClips(ids);
+    const startBeat = clipPointerBeat(e.clientX);
+    let orig = new Map(at.clips.filter(c => ids.has(c.id)).map(c => [c.id, c.start]));
+    const minStart = () => Math.min(...orig.values());
+    let moved = false;
+    let targets = ids; // ids being moved (copies after an Alt-drag duplicate)
+
+    const onMove = (me) => {
+      if (!moved && Math.abs(me.clientX - e.clientX) < 3) return;
+      if (!moved) {
+        moved = true;
+        saveSnapshot();
+        if (me.altKey) {
+          // Alt-drag duplicates: originals stay, copies are dragged
+          const copies = at.clips.filter(c => ids.has(c.id)).map(c => ({ ...c, id: crypto.randomUUID() }));
+          const map = new Map();
+          at.clips.filter(c => ids.has(c.id)).forEach((c, i) => map.set(copies[i].id, c.start));
+          onUpdateClips(at.trackId, clips => [...clips, ...copies], false);
+          targets = new Set(copies.map(c => c.id));
+          orig = map;
+          setSelectedClips(targets);
+        }
+      }
+      const raw = clipPointerBeat(me.clientX) - startBeat;
+      const anchor = orig.get([...targets][0]) ?? clip.start;
+      let delta = clipSnap(anchor + raw) - anchor;
+      delta = Math.max(delta, -minStart());
+      onUpdateClips(at.trackId, clips => clips.map(c => (targets.has(c.id) ? { ...c, start: orig.get(c.id) + delta } : c)), false);
+    };
+    const onUp = () => {
+      if (!moved && wasSelected && ids.size > 1) setSelectedClips(new Set([clip.id]));
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Find the recording's attacks ahead of time so the waveform handle can snap to them without a stall.
+  const syncBuffer = tempoMap && tempoMap.active ? (audioTracks.find(a => a.trackId === tempoMap.refId)?.audioBuffer || null) : null;
+  useEffect(() => {
+    if (!syncBuffer) return;
+    const t = setTimeout(() => { try { onsetTimes(syncBuffer); } catch { /* ignore */ } }, 400);
+    return () => clearTimeout(t);
+  }, [syncBuffer]);
+
+  // ---- Sync points: pin the sound at a spot in the audio to a grid position ----
+  const newPinId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2));
+  const handleClipDoubleClick = (e, at, clip) => {
+    e.stopPropagation();
+    if (tempoMap && tempoMap.active && tempoMap.refId !== at.trackId) return; // another track owns the tempo map
+    const m = mapFor(at);
+    const beat = clipPointerBeat(e.clientX); // free position: pin exactly where the sound is
+    onAddSyncPointAt && onAddSyncPointAt(at.trackId, clip, beat);
+  };
+
+  const handlePinMouseDown = (e, at, clip, pin) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (e.button === 2) { onUpdateSyncPoints(at.trackId, pts => pts.filter(p => p.id !== pin.id)); return; }
+    if (e.button !== 0 || !tempoMap || !tempoMap.active) return;
+    const tm = tempoMap;
+    // Top handle: which grid beat the pin sits on. The sound it is attached to stays put.
+    const { prev, next } = pinNeighbours(at, pin);
+    const spb0 = tm.spb0;
+    let lo = prev.beat + Math.max(0.005, (pin.time - prev.time) / (MAX_RATE * spb0));
+    let hi = Infinity;
+    if (next) {
+      lo = Math.max(lo, next.beat - (next.time - pin.time) / (MIN_RATE * spb0));
+      hi = next.beat - Math.max(0.005, (next.time - pin.time) / (MAX_RATE * spb0));
+    } else {
+      hi = prev.beat + (pin.time - prev.time) / (MIN_RATE * spb0);
+    }
+    if (hi < lo) hi = lo;
+    let saved = false;
+    const onMove = (me) => {
+      if (!saved) { saveSnapshot(); saved = true; }
+      // Free movement; a light magnet pulls onto a grid line when you come within a few pixels (Alt = no magnet)
+      let tb = clipPointerBeat(me.clientX);
+      const line = Math.round(tb); // whole-beat / bar lines
+      if (!me.altKey && Math.abs(line - tb) * cellWidth <= 6) tb = line;
+      const fileBeat = Math.min(hi, Math.max(lo, tm.beatToFileBeat(tb)));
+      onUpdateSyncPoints(at.trackId, pts => pts.map(p => (p.id === pin.id ? { ...p, beat: fileBeat } : p)), false);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Neighbours of a pin (the implicit file-start anchor counts as one) and the slowest / fastest
+  // the audio may play between two pins, so a drag can't flatten or invert the grid.
+  const MIN_RATE = 0.25, MAX_RATE = 4;
+  const pinNeighbours = (at, pin) => {
+    const sorted = [...(at.syncPoints || [])].sort((a, b) => a.time - b.time);
+    const idx = sorted.findIndex(p => p.id === pin.id);
+    return {
+      prev: idx > 0 ? sorted[idx - 1] : { time: 0, beat: 0 },
+      next: idx >= 0 && idx < sorted.length - 1 ? sorted[idx + 1] : null,
+    };
+  };
+
+  // Bottom handle: which point of the waveform the pin is attached to. The grid beat stays put and
+  // the waveform slides under the pin (drag right = the waveform moves right with the pointer).
+  const handlePinWaveMouseDown = (e, at, clip, pin) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (e.button !== 0 || !tempoMap || !tempoMap.active) return;
+    const tm = tempoMap; // frozen for the whole drag
+    const { prev, next } = pinNeighbours(at, pin);
+    const spb0 = tm.spb0;
+    const B = pin.beat;
+    let lo = prev.time + Math.max(0.005, MIN_RATE * spb0 * (B - prev.beat));
+    let hi = prev.time + MAX_RATE * spb0 * (B - prev.beat);
+    if (next) {
+      lo = Math.max(lo, next.time - MAX_RATE * spb0 * (next.beat - B));
+      hi = Math.min(hi, next.time - Math.max(0.005, MIN_RATE * spb0 * (next.beat - B)));
+    } else {
+      hi = Math.min(hi, at.audioDuration || Infinity);
+    }
+    lo = Math.max(lo, 0);
+    if (hi < lo) return;
+    const onsets = at.audioBuffer ? onsetTimes(at.audioBuffer) : [];
+    const startBeat = clipPointerBeat(e.clientX);
+    let saved = false;
+    const onMove = (me) => {
+      if (!saved) { saveSnapshot(); saved = true; }
+      const delta = clipPointerBeat(me.clientX) - startBeat;
+      let t = tm.timeOfFileBeat(B - delta);
+      // light magnet onto the nearest attack within a few pixels (Alt = none)
+      if (!me.altKey && onsets.length) {
+        let best = null, bestPx = 7;
+        for (const o of onsets) {
+          if (o < lo || o > hi) continue;
+          const px = Math.abs(tm.fileBeatOfTime(o) - tm.fileBeatOfTime(t)) * cellWidth;
+          if (px < bestPx) { bestPx = px; best = o; }
+        }
+        if (best != null) t = best;
+      }
+      t = Math.min(hi, Math.max(lo, t));
+      onUpdateSyncPoints(at.trackId, pts => pts.map(p => (p.id === pin.id ? { ...p, time: t } : p)), false);
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleClipTrimStart = (e, at, clip, side) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    if (!selectedClips.has(clip.id)) setSelectedClips(new Set([clip.id]));
+    const spb = clipSecPerBeat(at);
+    const m = mapFor(at);
+    const minBeats = 0.02 / spb;
+    const o = { start: clip.start, srcStart: clip.srcStart, srcEnd: clip.srcEnd };
+    const oEnd = clipTimeToBeat(o, o.srcEnd, m);
+    let saved = false;
+    const onMove = (me) => {
+      if (!saved) { saveSnapshot(); saved = true; }
+      const beat = clipSnap(clipPointerBeat(me.clientX));
+      if (side === 'left') {
+        const lo = Math.max(0, clipTimeToBeat(o, 0, m)); // cannot reveal audio before the file start
+        const nb = Math.min(Math.max(beat, lo), oEnd - minBeats);
+        onUpdateClips(at.trackId, clips => clips.map(c => (c.id === clip.id
+          ? { ...c, start: nb, srcStart: Math.max(0, clipBeatToTime(o, nb, m)) } : c)), false);
+      } else {
+        const hi = clipTimeToBeat(o, at.audioDuration, m); // cannot run past the file end
+        const nb = Math.max(Math.min(beat, hi), o.start + minBeats);
+        onUpdateClips(at.trackId, clips => clips.map(c => (c.id === clip.id
+          ? { ...c, srcEnd: Math.min(at.audioDuration, clipBeatToTime(o, nb, m)) } : c)), false);
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // Convert mouse Y to string+fret
+  // Marquee selection on the grid background
   const handleGridMouseDown = useCallback((e) => {
+    // a fresh press: forget a 'swallow the next click' flag left over from a press whose click never came
+    marqueeDidDragRef.current = false;
+    // Active audio track: the grid is a clip lane. Empty space deselects clips and places the playhead.
+    if (activeAudio) {
+      if (e.button === 0 && !e.target.closest('.audio-clip')) {
+        setSelectedClips(new Set());
+        const r = bodyRef.current.getBoundingClientRect();
+        const bx = e.clientX - r.left + bodyRef.current.scrollLeft;
+        const raw = xToBeat(bx, barSubdivisions, cellWidth, false);
+        const beat = freeMode ? raw : Math.round(raw / snapUnit) * snapUnit;
+        setSelectedBeat(Math.max(0, Math.min(totalCols - 1, beat)));
+        marqueeDidDragRef.current = true;
+        // Keep dragging to scrub: the recording plays under the pointer.
+        e.preventDefault();
+        startScrubDragRef.current(e, bodyRef.current);
+      }
+      return;
+    }
     // Shift + right-click drag: marquee-select erase (falls through to marquee logic below)
     // Plain right-click drag: brush-erase notes under the cursor
-    if (e.button === 2 && !playing && !e.shiftKey) {
+    if (e.button === 2 && !playing && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       rightDragEraseRef.current = true;
       saveSnapshot();
@@ -609,33 +1022,32 @@ export default function Timeline({
         const idx = parseInt(idxAttr, 10);
         if (Number.isNaN(idx)) return;
         setNotes(prev => prev.filter((_, i) => i !== idx));
-        setSelectedNotes(prev => {
-          if (!prev.has(idx)) return prev;
-          const next = new Set();
-          prev.forEach(i => {
-            if (i < idx) next.add(i);
-            else if (i > idx) next.add(i - 1);
-          });
-          return next;
-        });
+        setSelectedNotes(new Set());
       };
       eraseAt(e.clientX, e.clientY);
       marqueeDidDragRef.current = true;
-      const handleMove = (moveE) => eraseAt(moveE.clientX, moveE.clientY);
+      const handleMove = (moveE) => { if (moveE.buttons === 0) { handleUp(); return; } eraseAt(moveE.clientX, moveE.clientY); };
+      const noMenu = (ev) => ev.preventDefault();
       const handleUp = () => {
         document.body.style.cursor = prevCursor;
         window.removeEventListener('mousemove', handleMove);
         window.removeEventListener('mouseup', handleUp);
+        window.removeEventListener('blur', handleUp);
+        window.removeEventListener('contextmenu', noMenu, true);
       };
       window.addEventListener('mousemove', handleMove);
       window.addEventListener('mouseup', handleUp);
+      window.addEventListener('blur', handleUp);
+      window.addEventListener('contextmenu', noMenu, true);
       return;
     }
     // Shift+right-click: marquee-erase (continue into marquee code below with erase flag)
-    const isMarqueeErase = e.button === 2 && e.shiftKey && !playing;
+    // Alt + left-drag does the same (Firefox-based browsers always show their own menu on Shift + right-click)
+    const altErase = e.button === 0 && e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && !playing && !e.target.closest('.timeline-note');
+    const isMarqueeErase = (e.button === 2 && e.shiftKey && !playing) || altErase;
     if (isMarqueeErase) {
       e.preventDefault();
-      rightDragEraseRef.current = true;
+      if (e.button === 2) rightDragEraseRef.current = true;
       marqueeDidDragRef.current = true;
     } else {
       if (e.target.closest('.timeline-note')) return;
@@ -647,71 +1059,6 @@ export default function Timeline({
     const scrollTop = bodyRef.current.scrollTop;
     const x = e.clientX - rect.left + scrollLeft;
     const y = e.clientY - rect.top + scrollTop;
-
-    // Machine gun mode: paint notes by dragging
-    if (machineGunMode) {
-      const dur = noteDuration;
-      const startBeat = Math.floor(xToBeat(x, barSubdivisions, cellWidth, true) / dur) * dur;
-      const combo = yToPitch(y);
-      if (!combo) return;
-
-      saveSnapshot();
-      const painted = new Map(); // beat -> { stringIndex, fret }
-      painted.set(startBeat, combo);
-      setNotes(prev => {
-        // Remove any existing note at this beat+string, then add
-        const filtered = prev.filter(n => !(Math.abs(n.beat - startBeat) < 0.001 && n.stringIndex === combo.stringIndex));
-        return [...filtered, { stringIndex: combo.stringIndex, fret: combo.fret, beat: startBeat, duration: dur, velocity: defaultVelocity }];
-      });
-      playNote(combo.stringIndex, combo.fret, 0.15);
-
-      const handleMouseMove = (moveE) => {
-        const mx = moveE.clientX - rect.left + bodyRef.current.scrollLeft;
-        const my = moveE.clientY - rect.top + bodyRef.current.scrollTop;
-        const moveBeat = Math.floor(xToBeat(mx, barSubdivisions, cellWidth, true) / dur) * dur;
-        const moveCombo = yToPitch(my);
-        if (!moveCombo) return;
-        if (moveBeat < 0 || moveBeat >= totalCols) return;
-
-        // Fill all beats from start to current position
-        const minBeat = Math.min(startBeat, moveBeat);
-        const maxBeat = Math.max(startBeat, moveBeat);
-        const newNotes = [];
-        for (let b = minBeat; b <= maxBeat + 0.001; b += dur) {
-          const beat = Math.round(b * 10000) / 10000; // avoid float drift
-          if (beat >= totalCols) break;
-          if (!painted.has(beat)) {
-            // Interpolate pitch between start and current mouse Y
-            const t = maxBeat > minBeat ? (beat - minBeat) / (maxBeat - minBeat) : 0;
-            const interpY = y + (my - y) * ((beat - startBeat) / (moveBeat - startBeat || 1));
-            const beatCombo = yToPitch(interpY);
-            if (beatCombo) {
-              painted.set(beat, beatCombo);
-              newNotes.push({ stringIndex: beatCombo.stringIndex, fret: beatCombo.fret, beat, duration: dur, velocity: defaultVelocity });
-              playNote(beatCombo.stringIndex, beatCombo.fret, 0.1);
-            }
-          }
-        }
-        if (newNotes.length > 0) {
-          setNotes(prev => {
-            // Remove existing at these beats+strings
-            const beatSet = new Set(newNotes.map(n => `${n.beat.toFixed(4)}_${n.stringIndex}`));
-            const filtered = prev.filter(n => !beatSet.has(`${n.beat.toFixed(4)}_${n.stringIndex}`));
-            return [...filtered, ...newNotes];
-          });
-        }
-      };
-
-      const handleMouseUp = () => {
-        window.removeEventListener('mousemove', handleMouseMove);
-        window.removeEventListener('mouseup', handleMouseUp);
-      };
-
-      window.addEventListener('mousemove', handleMouseMove);
-      window.addEventListener('mouseup', handleMouseUp);
-      marqueeDidDragRef.current = true;
-      return;
-    }
 
     // Click-and-drag to place a note and resize its duration
     if (!cursorModeRef.current && !e.shiftKey && e.button === 0) {
@@ -728,9 +1075,18 @@ export default function Timeline({
         const rowFromTop = Math.floor(y / rowHeight);
         const pitchRow = Math.max(0, Math.min(totalRows - 1, totalRows - 1 - rowFromTop));
         const midiTarget = pitchRowToMidi(pitchRow);
+        // A template is armed: this click stamps it here instead of placing a single note
+        if (armedTemplate && onStampTemplate) {
+          marqueeDidDragRef.current = true;
+          onStampTemplate(Math.round(beat * 10000) / 10000, midiTarget);
+          return;
+        }
         const allCombos = pitchRowCombos(pitchRow);
         const occupied = new Set(
-          notes.filter(n => Math.abs(n.beat - finalBeatForCombo) < 0.001).map(n => n.stringIndex)
+          notes.filter((n, i) => Math.abs(n.beat - finalBeatForCombo) < 0.001
+            // a selected note sounding here also holds its string, so the new note goes elsewhere
+            || (selectedNotes.has(i) && n.beat < finalBeatForCombo && n.beat + (n.duration || 1) > finalBeatForCombo))
+            .map(n => n.stringIndex)
         );
 
         const posEnd = Math.min(position + 4, NUM_FRETS);
@@ -749,8 +1105,9 @@ export default function Timeline({
             );
             if (exact >= 0) { toggled = true; return prev.filter((_, i) => i !== exact); }
             // Truncate any earlier note on the same string that would overlap the new note
-            const truncated = prev.map(n => {
-              if (n.stringIndex !== combo.stringIndex) return n;
+            // (selected notes are never trimmed by placing a new note)
+            const truncated = prev.map((n, i) => {
+              if (n.stringIndex !== combo.stringIndex || selectedNotes.has(i)) return n;
               const nEnd = n.beat + (n.duration || 1);
               if (n.beat < finalBeat && nEnd > finalBeat) {
                 return { ...n, duration: Math.max(0.01, finalBeat - n.beat) };
@@ -776,7 +1133,7 @@ export default function Timeline({
           });
           setSelectedBeat(beat);
           setSelectedNotes(new Set());
-          playNote(combo.stringIndex, combo.fret, 0.2);
+          playNote(combo.stringIndex, combo.fret, 0.2, 0.8, previewRef.current.inst, previewRef.current.vol);
           marqueeDidDragRef.current = true; // prevent handleClick from also firing
           if (combo.position != null && combo.position !== position && setPosition) {
             setPosition(combo.position);
@@ -879,14 +1236,19 @@ export default function Timeline({
 
     let lastShiftKey = e.shiftKey;
     const handleMouseMove = (moveE) => {
+      // The button was let go somewhere we did not see (a browser menu swallowed the mouse-up): finish the drag now.
+      if (moveE.buttons === 0) { handleMouseUp(); return; }
       lastShiftKey = moveE.shiftKey;
       autoPan.update(moveE.clientX, moveE.clientY);
       runMarqueeMove(moveE.clientX, moveE.clientY, moveE.shiftKey);
     };
     autoPan.start(e.clientX, e.clientY, (cx, cy) => runMarqueeMove(cx, cy, lastShiftKey));
 
+    const noMenu = (ev) => { if (isMarqueeErase) ev.preventDefault(); };
     const handleMouseUp = () => {
       autoPan.stop();
+      window.removeEventListener('blur', handleMouseUp);
+      window.removeEventListener('contextmenu', noMenu, true);
       const wasErase = marqueeRef.current && marqueeRef.current.erase;
       if (wasErase && marqueeRef.current && marqueeRef.current.didMove) {
         setSelectedNotes(prev => {
@@ -905,7 +1267,7 @@ export default function Timeline({
 
     window.addEventListener('mousemove', handleMouseMove);
     window.addEventListener('mouseup', handleMouseUp);
-  }, [playing, notes, selectedNotes, setSelectedNotes, setNotes, machineGunMode, noteDuration, saveSnapshot, yToPitch, freeMode, snapUnit, cellWidth, barSubdivisions, totalCols, defaultVelocity, setSelectedBeat, rowHeight, position, setPosition, activeInstanceScheme]);
+  }, [playing, notes, selectedNotes, setSelectedNotes, setNotes, noteDuration, saveSnapshot, yToPitch, freeMode, snapUnit, cellWidth, barSubdivisions, totalCols, defaultVelocity, setSelectedBeat, rowHeight, position, setPosition, activeInstanceScheme, activeAudio, setSelectedClips, armedTemplate, onStampTemplate]);
 
   // Sync vertical scroll from external source (fretboard)
   useEffect(() => {
@@ -956,7 +1318,7 @@ export default function Timeline({
       pendingZoomAnchorRef.current = { beat: anchorBeat, mouseX: viewportWidth / 2 };
       setTimelineZoom(z => {
         const factor = dir > 0 ? 1.25 : 1 / 1.25;
-        return Math.max(0.2, Math.min(40, z * factor));
+        return Math.max(0.02, Math.min(40, z * factor));
       });
     };
     window.addEventListener('timeline-zoom', onZoomEvent);
@@ -981,27 +1343,54 @@ export default function Timeline({
     document.addEventListener('mousemove', onMove);
     return () => document.removeEventListener('mousemove', onMove);
   }, []);
+  // Wheel zoom is gathered and applied once per frame (a fast trackpad pinch sends far more events than frames, and
+  // every zoom step re-draws the timeline). Wheel amounts are turned into pixels first: some browsers (Firefox) report
+  // lines or pages instead, which made the zoom nearly invisible.
+  const zoomAcc = useRef({ h: 0, v: 0, raf: 0 });
+  const wheelPixels = (e) => { const d = e.deltaY || e.deltaX; return e.deltaMode === 1 ? d * 16 : e.deltaMode === 2 ? d * 100 : d; };
+  const zoomLive = useRef({});
+  zoomLive.current = { playing, currentBeat, selectedBeat };
+  const scheduleZoom = () => {
+    const a = zoomAcc.current;
+    if (a.raf) return;
+    a.raf = requestAnimationFrame(() => {
+      a.raf = 0;
+      const { h, v } = a; a.h = 0; a.v = 0;
+      if (v) { queueVerticalZoomAnchor(); applyVerticalZoom(z => z * Math.exp(-v * 0.005)); }
+      if (h) {
+        // Anchor wheel/trackpad zoom at the playhead centered in the viewport (Ableton-style).
+        const { playing: pl, currentBeat: cb, selectedBeat: sb } = zoomLive.current;
+        const anchorBeat = (pl && cb != null) ? cb : (sb ?? 0);
+        if (bodyRef.current) pendingZoomAnchorRef.current = { beat: anchorBeat, mouseX: bodyRef.current.clientWidth / 2 };
+        setTimelineZoom(z => Math.max(0.02, Math.min(40, z * Math.exp(-h * 0.005))));
+      }
+    });
+  };
   useEffect(() => {
     const handleWheel = (e) => {
       const hk = hotkeysRef.current;
       if (!hk || !bodyRef.current) return;
-      const rect = bodyRef.current.getBoundingClientRect();
+      // Vertical zoom works anywhere over the timeline window (ruler and note gutter too); horizontal zoom over the grid body.
+      // Ctrl (or Cmd on a Mac) + wheel = horizontal zoom, which is also what a trackpad pinch sends (a pinch arrives as
+      // Ctrl + wheel). Ctrl/Cmd + Shift + wheel = vertical zoom, and so is Cmd + pinch (both Ctrl and Cmd flags).
+      const vWheel = matchesWheelHotkey(e, hk.verticalZoomWheel);
+      const hWheel = matchesWheelHotkey(e, hk.zoomWheel);
+      const box = (vWheel && bodyRef.current.closest('.timeline-container')) || bodyRef.current;
+      const rect = box.getBoundingClientRect();
       if (e.clientX < rect.left || e.clientX > rect.right ||
           e.clientY < rect.top || e.clientY > rect.bottom) return;
-      // Ctrl+Shift+wheel → vertical zoom. Checked before Ctrl+wheel because the
-      // vertical combo is a strict superset of the horizontal one.
-      if (matchesWheelHotkey(e, hk.verticalZoomWheel)) {
+      // (both bindable in Settings)
+      if (vWheel) {
         e.preventDefault();
-        queueVerticalZoomAnchor();
-        applyVerticalZoom(v => v * (1 - e.deltaY * 0.005));
+        // Shift+wheel is reported as horizontal scroll (deltaX) on macOS, so fall back to it.
+        zoomAcc.current.v += wheelPixels(e);
+        scheduleZoom();
         return;
       }
-      if (!matchesWheelHotkey(e, hk.zoomWheel)) return;
+      if (!hWheel) return;
       e.preventDefault();
-      // Anchor wheel/trackpad zoom at the playhead centered in the viewport (Ableton-style).
-      const anchorBeat = (playing && currentBeat != null) ? currentBeat : (selectedBeat ?? 0);
-      pendingZoomAnchorRef.current = { beat: anchorBeat, mouseX: bodyRef.current.clientWidth / 2 };
-      setTimelineZoom(z => Math.max(0.2, Math.min(40, z * (1 - e.deltaY * 0.005))));
+      zoomAcc.current.h += wheelPixels(e);
+      scheduleZoom();
     };
     document.addEventListener('wheel', handleWheel, { passive: false });
     return () => document.removeEventListener('wheel', handleWheel);
@@ -1114,15 +1503,87 @@ export default function Timeline({
     return () => document.removeEventListener('wheel', handleWheel);
   }, [notes, setNotes, selectedNotes, barSubdivisions, cellWidth]);
 
-  // Shift+wheel to pan horizontally, plain wheel scrolls vertically only
+  // --- Auto-growing timeline -------------------------------------------------
+  // Right edge behaves as a wall first. Growth only arms after the user has hit
+  // the edge, paused EDGE_PAUSE_MS, and then started a *fresh* scroll stream
+  // (inertia tails and continuous scrolling never arm it).
+  const growRef = useRef({ edgeSince: 0, timer: null, timerDone: false, armed: false, lastT: 0, lastAbs: 0, pending: 0 });
+  const growLiveRef = useRef({});
+  growLiveRef.current = { onGrowBars, barWidth: cellWidth * (timeSignature?.[0] || 4), playing, noteCount: notes.length };
+
+  const resetGrow = () => {
+    const g = growRef.current;
+    clearTimeout(g.timer);
+    g.timer = null; g.timerDone = false; g.armed = false;
+  };
+
+  // Reset on play and on note entry
+  useEffect(() => { if (playing) resetGrow(); }, [playing]);
+  const prevNoteCount = useRef(notes.length);
+  useEffect(() => {
+    if (notes.length > prevNoteCount.current) resetGrow();
+    prevNoteCount.current = notes.length;
+  }, [notes.length]);
+  useEffect(() => () => clearTimeout(growRef.current.timer), []);
+
+  // Apply scroll that was requested while the grid was still too short
+  useLayoutEffect(() => {
+    const g = growRef.current;
+    if (g.pending && bodyRef.current) {
+      bodyRef.current.scrollLeft += g.pending;
+      g.pending = 0;
+    }
+  }, [barSubdivisions.length]);
+
+  // Shift+wheel (or horizontal trackpad) pans; plain wheel scrolls vertically only
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
+    const EDGE_PAUSE_MS = 500;
+    const STREAM_GAP_MS = 90;
+    const MAX_BARS_PER_EVENT = 2;
     const handleWheel = (e) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return; // let zoom/velocity handlers take over
-      if (e.shiftKey) {
-        e.preventDefault();
-        el.scrollLeft += e.deltaY;
+      const g = growRef.current;
+      const live = growLiveRef.current;
+
+      // Track every wheel event so we can tell where a stream begins
+      const mag = Math.max(Math.abs(e.deltaX), Math.abs(e.deltaY));
+      const now = performance.now();
+      const newStream = now - g.lastT > STREAM_GAP_MS || mag > g.lastAbs * 1.5 + 2;
+      g.lastT = now; g.lastAbs = mag;
+
+      let dx = 0;
+      if (e.shiftKey) dx = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      else if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) dx = e.deltaX;
+      else return; // vertical scroll — native
+
+      if (e.shiftKey) { e.preventDefault(); el.scrollLeft += dx; }
+
+      if (dx < 0) { resetGrow(); return; }               // scrolling left resets
+      if (dx === 0) return;
+
+      const atEdge = el.scrollLeft + el.clientWidth >= el.scrollWidth - 2;
+      if (!atEdge) return;                                // armed state survives while growing
+      e.preventDefault();                                 // no rubber-band / back-swipe at the wall
+
+      if (g.armed) {
+        const bars = Math.min(MAX_BARS_PER_EVENT, Math.max(1, Math.ceil(dx / live.barWidth)));
+        g.pending += dx;
+        live.onGrowBars?.(bars);
+        return;
+      }
+      if (!g.timer && !g.timerDone) {                     // first hit: start the pause timer
+        g.timer = setTimeout(() => { g.timer = null; g.timerDone = true; }, EDGE_PAUSE_MS);
+        return;
+      }
+      if (newStream) {
+        if (g.timerDone) {                                // fresh stream after the pause → arm
+          g.armed = true;
+        } else {                                          // deliberate re-scroll before expiry → restart
+          clearTimeout(g.timer);
+          g.timer = setTimeout(() => { g.timer = null; g.timerDone = true; }, EDGE_PAUSE_MS);
+        }
       }
     };
     el.addEventListener('wheel', handleWheel, { passive: false });
@@ -1183,7 +1644,22 @@ export default function Timeline({
   }
 
   return (
-    <div className="timeline-container" style={{ position: 'relative' }}>
+    <div
+      className={`timeline-container${phantomEditing ? ' phantom-editing' : ''}`}
+      style={{ position: 'relative' }}
+      onMouseDownCapture={(e) => {
+        if (!altSpaceRef.current || e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        startContentDrag(e);
+      }}
+    >
+      {phantomMenu && createPortal(
+        <div className="tab-context-menu" style={{ position: 'fixed', left: phantomMenu.x, top: phantomMenu.y, zIndex: 100000 }} onMouseDown={(e) => e.stopPropagation()}>
+          <div className="tab-context-menu-title">{phantomMenu.idx.length} note{phantomMenu.idx.length === 1 ? '' : 's'}</div>
+          <button className="tab-context-menu-item" onClick={() => { onCopyToPhantom(phantomMenu.idx); setPhantomMenu(null); }}
+            title="Enter these notes on the phantom track, all lasting the whole span of the selection">Copy to phantom track</button>
+        </div>, document.body)}
       {showVerticalZoomButtons && setTimelineVerticalZoom && (
         <div className="timeline-vzoom-dock" style={{
           position: 'absolute', top: 4, right: 8, zIndex: 5,
@@ -1206,9 +1682,9 @@ export default function Timeline({
       {/* Header row: piano spacer + bar numbers */}
       <div style={{ display: 'flex', flexShrink: 0 }}>
         <div className="piano-spacer" />
-        <div className="timeline-header" ref={headerRef} onMouseDown={handleHeaderMouseDown} style={{ flex: 1 }}
+        <div className="timeline-header" ref={headerRef} onMouseDown={handleHeaderMouseDown} onMouseEnter={scrubPrepare} style={{ flex: 1 }}
           onMouseMove={(e) => {
-            if (!loop || loopDragRef.current) return;
+            if (!(loop || loopStart > 0 || loopEnd < totalCols) || loopDragRef.current) return;
             const rect = headerRef.current.getBoundingClientRect();
             const scrollLeft = bodyRef.current ? bodyRef.current.scrollLeft : 0;
             const x = e.clientX - rect.left + scrollLeft;
@@ -1243,10 +1719,17 @@ export default function Timeline({
           }}
         >
           <div style={{ position: 'relative', transform: `translateX(-${headerScrollLeft}px)`, width: gridWidth, height: '100%' }}>
-            {loop && <div
-              className="loop-region-header"
+            {(loop || loopStart > 0 || loopEnd < totalCols) && <div
+              className={`loop-region-header${loop ? '' : ' inactive'}`}
               style={{ left: loopLeftPx, width: loopWidthPx }}
             />}
+            {/* Sections: each marker starts a named span that runs to the next marker */}
+            {[...markers].sort((x, y) => x.beat - y.beat).map((m, i, arr) => {
+              const end = i + 1 < arr.length ? arr[i + 1].beat : totalCols;
+              const left = beatToX(m.beat, barSubdivisions, cellWidth);
+              const width = beatToX(end, barSubdivisions, cellWidth) - left;
+              return <div key={`sec-${m.id}`} className="timeline-section" style={{ left, width: Math.max(2, width - 1), background: m.color || '#b24fcc' }} title={m.name} />;
+            })}
             {/* Markers */}
             {markers.map(marker => (
               <div
@@ -1318,6 +1801,8 @@ export default function Timeline({
             {/* Beat labels and bar lines */}
             {Array.from({ length: totalCols }, (_, i) => {
               const isBar = starts.includes(i);
+              // zoomed out, the beat numbers (1.2, 1.3 ...) disappear and only the bar numbers stay
+              if (!isBar && colWidth(beatToBar(i, barSubdivisions).barIndex, barSubdivisions, cellWidth) < 24) return null;
               return (
                 <div
                   key={i}
@@ -1363,6 +1848,15 @@ export default function Timeline({
                 }}
               />
             )}
+            {/* Grab handle on the playhead: drag it to scrub the audio, in any loop mode */}
+            {!playing && selectedBeat !== null && (
+              <div
+                className="scrub-handle"
+                style={{ left: beatToX(selectedBeat, barSubdivisions, cellWidth) }}
+                title="Drag to scrub: the recording plays under the playhead"
+                onMouseDown={(e) => { if (e.button !== 0) return; e.stopPropagation(); e.preventDefault(); startScrubDrag(e); }}
+              />
+            )}
             {/* Playhead in header */}
             {playing && (
               <div ref={headerPlayheadRef} className="header-playhead" style={{ left: beatToX(currentBeat ?? 0, barSubdivisions, cellWidth) }} />
@@ -1385,15 +1879,13 @@ export default function Timeline({
             {pianoKeys.map((key) => {
               const isHovered = hoveredNote &&
                 noteToPitchRow(hoveredNote.stringIndex, hoveredNote.fret) === key.pitchRow;
-              const isChordRoot = chordRoot &&
-                noteToPitchRow(chordRoot.stringIndex, chordRoot.fret) === key.pitchRow;
               const combos = pitchRowCombos(key.pitchRow);
               // Pick the combo with lowest fret (first position playing)
               const repCombo = combos.reduce((best, c) => (!best || c.fret < best.fret) ? c : best, null);
               return (
                 <div
                   key={key.midi}
-                  className={`piano-key ${key.isBlack ? 'black' : 'white'} ${isHovered ? 'hovered' : ''} ${isChordRoot ? 'chord-root' : ''}`}
+                  className={`piano-key ${key.isBlack ? 'black' : 'white'} ${isHovered ? 'hovered' : ''}`}
                   style={{
                     position: 'absolute',
                     top: key.top,
@@ -1401,22 +1893,12 @@ export default function Timeline({
                     left: 0,
                     right: key.isBlack ? undefined : 0,
                     // Octave marker on the C/B boundary, aligned with the grid's
-                    borderBottomColor: key.isC ? '#555' : undefined,
+                    borderBottomColor: key.isC ? '#46464a' : undefined,
                   }}
                   onMouseEnter={() => {
                     if (repCombo) {
                       setHoveredNote({ stringIndex: repCombo.stringIndex, fret: repCombo.fret });
-                      if (hoverPreviewPiano) playNote(repCombo.stringIndex, repCombo.fret, 0.15, hoverVolume);
-                    }
-                  }}
-                  onClick={() => {
-                    if (repCombo && setChordRoot) {
-                      // Toggle: click same key to deselect
-                      if (chordRoot && noteToPitchRow(chordRoot.stringIndex, chordRoot.fret) === key.pitchRow) {
-                        setChordRoot(null);
-                      } else {
-                        setChordRoot({ stringIndex: repCombo.stringIndex, fret: repCombo.fret });
-                      }
+                      if (hoverPreviewPiano) playNote(repCombo.stringIndex, repCombo.fret, 0.15, hoverVolume, previewRef.current.inst, previewRef.current.vol);
                     }
                   }}
                 >
@@ -1463,10 +1945,14 @@ export default function Timeline({
             if (onTimelineHover) onTimelineHover(null);
           }}
           onScroll={(e) => { setVerticalScroll(e.target.scrollTop); setHeaderScrollLeft(e.target.scrollLeft); }}
-          style={{ flex: 1, cursor: machineGunMode ? 'cell' : undefined }}
+          style={{ flex: 1 }}
         >
         <div className="timeline-grid" style={{ width: gridWidth, height: gridTotalHeight }}>
           {/* Loop region highlight in grid */}
+          {!loop && (loopStart > 0 || loopEnd < totalCols) && <>
+            <div className="loop-boundary inactive" style={{ left: loopLeftPx }} />
+            <div className="loop-boundary inactive" style={{ left: loopLeftPx + loopWidthPx }} />
+          </>}
           {loop && <>
             <div
               className="loop-region-grid"
@@ -1534,7 +2020,7 @@ export default function Timeline({
                 right: 0,
                 top: pitchRowTopPx(k.pitchRow) + rowHeight,
                 height: '1px',
-                background: '#444',
+                background: '#2c2c31',
                 zIndex: 1,
               }}
             />
@@ -1543,8 +2029,8 @@ export default function Timeline({
           {/* Vertical bar/beat lines — scale brightness with zoom */}
           {(() => {
             const zoomFactor = Math.min(1, Math.max(0, (cellWidth - 6) / 40));
-            const beatAlpha = 0.04 + zoomFactor * 0.25;
-            const barAlpha = 0.3 + zoomFactor * 0.5;
+            const beatAlpha = 0.03 + zoomFactor * 0.09;
+            const barAlpha = 0.14 + zoomFactor * 0.26;
             return Array.from({ length: totalCols }, (_, i) => {
               const isBar = starts.includes(i);
               if (!isBar && beatAlpha <= 0.01) return null;
@@ -1555,8 +2041,8 @@ export default function Timeline({
                   style={{
                     left: beatToX(i, barSubdivisions, cellWidth),
                     borderLeftColor: isBar
-                      ? `rgba(255, 255, 255, ${barAlpha})`
-                      : `rgba(255, 255, 255, ${beatAlpha})`,
+                      ? `rgba(232, 230, 225, ${barAlpha})`
+                      : `rgba(232, 230, 225, ${beatAlpha})`,
                   }}
                 />
               );
@@ -1602,101 +2088,185 @@ export default function Timeline({
             />
           ))}
 
-          {/* Audio waveforms — split into tiles so each pixel maps 1:1 with display.
-              Width is locked to the track's originalBpm so tempo changes stretch playback
-              but keep the waveform aligned to the beat grid that was in effect at import. */}
-          {audioTracks.flatMap(at => {
-            const refBpm = at.originalBpm || bpm;
-            const durationBeats = timeToBeat(at.audioDuration, refBpm, timeSignature[1]);
-            const startX = beatToX(at.audioOffset, barSubdivisions, cellWidth);
-            const endX = beatToX(at.audioOffset + durationBeats, barSubdivisions, cellWidth);
-            const totalWidth = Math.max(1, endX - startX);
-            const TILE_W = 4096;
-            const tileCount = Math.ceil(totalWidth / TILE_W);
-            const color = at.isActive ? '#3498db' : '#888';
-            const peaks = at.waveformPeaks;
-            const buffer = at.audioBuffer;
-            const canvases = [];
-            for (let ti = 0; ti < tileCount; ti++) {
-              const tileOffset = ti * TILE_W;
-              const tileWidth = Math.min(TILE_W, totalWidth - tileOffset);
-              const tileStartFrac = tileOffset / totalWidth;
-              const tileEndFrac = (tileOffset + tileWidth) / totalWidth;
-              canvases.push(
-                <canvas
-                  key={`waveform-${at.trackId}-${ti}`}
-                  width={Math.round(tileWidth)}
-                  height={gridTotalHeight}
-                  style={{
-                    position: 'absolute',
-                    left: startX + tileOffset,
-                    top: 0,
-                    width: tileWidth,
-                    height: gridTotalHeight,
-                    opacity: at.isActive ? 0.5 : (at.bgOpacity ?? 0.2),
-                    pointerEvents: 'none',
-                    zIndex: 2,
-                  }}
-                  ref={el => {
-                    if (!el) return;
-                    const c2d = el.getContext('2d');
-                    const w = el.width;
-                    const h = el.height;
-                    c2d.clearRect(0, 0, w, h);
-                    c2d.fillStyle = color;
-                    const mid = h / 2;
-
-                    const precomputedInTile = peaks ? peaks.length * (tileEndFrac - tileStartFrac) : 0;
-                    if (buffer && precomputedInTile < w) {
-                      const data = buffer.getChannelData(0);
-                      const sampleStart = Math.floor(tileStartFrac * data.length);
-                      const sampleEnd = Math.floor(tileEndFrac * data.length);
-                      const span = sampleEnd - sampleStart;
-                      const samplesPerPixel = span / w;
-                      if (samplesPerPixel >= 1) {
-                        for (let i = 0; i < w; i++) {
-                          const s = sampleStart + Math.floor(i * samplesPerPixel);
-                          const e = sampleStart + Math.floor((i + 1) * samplesPerPixel);
-                          let min = 0, max = 0;
-                          for (let j = s; j < e; j++) {
-                            const v = data[j];
-                            if (v > max) max = v;
-                            else if (v < min) min = v;
-                          }
-                          const yTop = mid - max * mid;
-                          const yBot = mid - min * mid;
-                          c2d.fillRect(i, yTop, 1, Math.max(1, yBot - yTop));
-                        }
-                      } else {
-                        c2d.strokeStyle = color;
-                        c2d.lineWidth = 1;
-                        c2d.beginPath();
-                        for (let i = 0; i < w; i++) {
-                          const pos = sampleStart + (i / (w - 1 || 1)) * Math.max(0, span - 1);
-                          const i0 = Math.floor(pos);
-                          const i1 = Math.min(i0 + 1, data.length - 1);
-                          const frac = pos - i0;
-                          const v = data[i0] * (1 - frac) + data[i1] * frac;
-                          const y = mid - v * mid;
-                          if (i === 0) c2d.moveTo(i, y);
-                          else c2d.lineTo(i, y);
-                        }
-                        c2d.stroke();
-                      }
-                    } else if (peaks) {
-                      for (let i = 0; i < w; i++) {
-                        const frac = tileStartFrac + (i / w) * (tileEndFrac - tileStartFrac);
-                        const peakIdx = Math.min(peaks.length - 1, Math.floor(frac * peaks.length));
-                        const peak = peaks[peakIdx] || 0;
-                        const barH = peak * mid;
-                        c2d.fillRect(i, mid - barH, 1, barH * 2);
-                      }
-                    }
-                  }}
+          {/* Pitch heat maps (what the pitch model hears), behind the clips and notes */}
+          {pitchHeats && audioTracks.flatMap(at => {
+            const analysis = pitchHeats[at.trackId];
+            if (!analysis) return [];
+            const m = mapFor(at);
+            const mapSig = `${(m.knotBeats || []).join(',')}|${m.spb ?? ''}|${m.spb0 ?? ''}|${m.anchor ?? ''}`;
+            return (at.clips || []).map(clip => {
+              const lenBeats = clipTimeToBeat(clip, clip.srcEnd, m) - clip.start;
+              const startX = beatToX(clip.start, barSubdivisions, cellWidth);
+              const widthPx = Math.max(1, beatToX(clip.start + lenBeats, barSubdivisions, cellWidth) - startX);
+              return (
+                <PitchHeat
+                  key={`heat-${at.trackId}-${clip.id}`}
+                  analysis={analysis}
+                  clip={clip}
+                  map={m}
+                  startX={startX}
+                  widthPx={widthPx}
+                  totalRows={totalRows}
+                  rowHeight={rowHeight}
+                  xToBeat={(x) => xToBeat(x, barSubdivisions, cellWidth, false)}
+                  beatToX={(b) => beatToX(b, barSubdivisions, cellWidth)}
+                  sig={`${analysis.attacks ? analysis.attacks.length : 0}|${cellWidth}|${rowHeight}|${barSubdivisions.join('.')}|${mapSig}|${clip.start}|${clip.srcStart}|${clip.srcEnd}|${swingActive ? swing : ''}`}
                 />
               );
-            }
-            return canvases;
+            });
+          })}
+
+          {/* Audio clips — DAW-style regions. Each clip draws its slice of the file in 1:1 pixel
+              tiles. Width is locked to the track's originalBpm so tempo changes stretch playback
+              but keep the clip aligned to the beat grid that was in effect at import.
+              Clips of the active audio track are interactive (move / trim / select / split). */}
+          {audioTracks.flatMap(at => {
+            const refBpm = at.originalBpm || bpm;
+            const spb = 1 / timeToBeat(1, refBpm, timeSignature[1]);
+            const fileDur = at.audioDuration || 1;
+            const color = at.isActive ? '#d9a6ec' : '#6b6b70';
+            const peaks = at.waveformPeaks;
+            const buffer = at.audioBuffer;
+            const m = mapFor(at);
+            const showPins = false; // sync points are only shown and edited in the Sync editor
+            return (at.clips || []).map(clip => {
+              const clipDur = clip.srcEnd - clip.srcStart;
+              const lenBeats = clipTimeToBeat(clip, clip.srcEnd, m) - clip.start;
+              const startX = beatToX(clip.start, barSubdivisions, cellWidth);
+              const endX = beatToX(clip.start + lenBeats, barSubdivisions, cellWidth);
+              const totalWidth = Math.max(1, endX - startX);
+              const TILE_W = 4096;
+              // Tiles per span between sync points; each span is stretched to its beat width.
+              const tiles = [];
+              clipSpans(clip, m).forEach(span => {
+                const spanX0 = beatToX(clip.start + span.b0, barSubdivisions, cellWidth) - startX;
+                const spanX1 = beatToX(clip.start + span.b1, barSubdivisions, cellWidth) - startX;
+                const spanW = Math.max(0.5, spanX1 - spanX0);
+                const n = Math.ceil(spanW / TILE_W);
+                for (let ti = 0; ti < n; ti++) {
+                  const off = ti * TILE_W;
+                  const w = Math.min(TILE_W, spanW - off);
+                  tiles.push({
+                    left: spanX0 + off,
+                    width: w,
+                    fStart: (span.t0 + (off / spanW) * (span.t1 - span.t0)) / fileDur,
+                    fEnd: (span.t0 + ((off + w) / spanW) * (span.t1 - span.t0)) / fileDur,
+                  });
+                }
+              });
+              const interactive = at.isActive;
+              const isSel = selectedClips.has(clip.id);
+              // Editable clips are a compact lane (waveform centred in view); inactive ones stay a faint full-height backdrop.
+              const clipH = interactive ? Math.min(gridTotalHeight, 360) : gridTotalHeight;
+              const canvases = [];
+              for (let ti = 0; ti < tiles.length; ti++) {
+                const { left: tileOffset, width: tileWidth, fStart, fEnd } = tiles[ti];
+                canvases.push(
+                  <canvas
+                    key={`wf-${clip.id}-${ti}`}
+                    width={Math.round(tileWidth)}
+                    height={clipH}
+                    style={{
+                      position: 'absolute', left: tileOffset, top: 0,
+                      width: tileWidth, height: clipH,
+                      opacity: interactive ? 0.85 : (at.bgOpacity ?? 0.2),
+                      pointerEvents: 'none',
+                    }}
+                    ref={el => {
+                      if (!el) return;
+                      const c2d = el.getContext('2d');
+                      const w = el.width;
+                      const h = el.height;
+                      c2d.clearRect(0, 0, w, h);
+                      c2d.fillStyle = color;
+                      const mid = h / 2;
+                      const precomputedInTile = peaks ? peaks.length * (fEnd - fStart) : 0;
+                      if (buffer && precomputedInTile < w) {
+                        const data = buffer.getChannelData(0);
+                        const sampleStart = Math.floor(fStart * data.length);
+                        const sampleEnd = Math.floor(fEnd * data.length);
+                        const span = sampleEnd - sampleStart;
+                        const samplesPerPixel = span / w;
+                        if (samplesPerPixel >= 1) {
+                          for (let i = 0; i < w; i++) {
+                            const s0 = sampleStart + Math.floor(i * samplesPerPixel);
+                            const e0 = sampleStart + Math.floor((i + 1) * samplesPerPixel);
+                            let min = 0, max = 0;
+                            for (let j = s0; j < e0; j++) {
+                              const v = data[j];
+                              if (v > max) max = v;
+                              else if (v < min) min = v;
+                            }
+                            c2d.fillRect(i, mid - max * mid, 1, Math.max(1, (max - min) * mid));
+                          }
+                        } else {
+                          c2d.strokeStyle = color;
+                          c2d.lineWidth = 1;
+                          c2d.beginPath();
+                          for (let i = 0; i < w; i++) {
+                            const pos = sampleStart + (i / (w - 1 || 1)) * Math.max(0, span - 1);
+                            const i0 = Math.floor(pos);
+                            const i1 = Math.min(i0 + 1, data.length - 1);
+                            const v = data[i0] * (1 - (pos - i0)) + data[i1] * (pos - i0);
+                            if (i === 0) c2d.moveTo(i, mid - v * mid); else c2d.lineTo(i, mid - v * mid);
+                          }
+                          c2d.stroke();
+                        }
+                      } else if (peaks) {
+                        for (let i = 0; i < w; i++) {
+                          const frac = fStart + (i / w) * (fEnd - fStart);
+                          const peak = peaks[Math.min(peaks.length - 1, Math.floor(frac * peaks.length))] || 0;
+                          c2d.fillRect(i, mid - peak * mid, 1, peak * mid * 2);
+                        }
+                      }
+                    }}
+                  />
+                );
+              }
+              return (
+                <div
+                  key={`clip-${at.trackId}-${clip.id}`}
+                  className={`audio-clip${interactive ? ' interactive' : ''}${isSel ? ' selected' : ''}`}
+                  style={{ left: startX, width: totalWidth, height: clipH }}
+                  onMouseDown={interactive ? (e) => handleClipMouseDown(e, at, clip) : undefined}
+                  title={undefined}
+                >
+                  {canvases}
+                  {showPins && (at.syncPoints || []).map(p => ({ p, beat: tempoMap.fileBeatToBeat(p.beat) }))
+                    .filter(({ beat }) => beat >= clip.start - 1e-6 && beat <= clip.start + lenBeats + 1e-6)
+                    .map(({ p, beat }) => {
+                    // a pin sits on the grid beat it defines, so dragging it lands exactly on a line
+                    const px = beatToX(beat, barSubdivisions, cellWidth) - startX;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`sync-pin${interactive ? '' : ' passive'}`}
+                        style={{ left: px }}
+                        title={interactive ? 'Sync point: drag the top handle to move it along the grid (which beat this sound is on). Alt = no snapping. Right-click to remove.' : undefined}
+                        onMouseDown={interactive ? (e) => handlePinMouseDown(e, at, clip, p) : undefined}
+                        onContextMenu={interactive ? (e) => e.preventDefault() : undefined}
+                        onDoubleClick={interactive ? (e) => e.stopPropagation() : undefined}
+                      >
+                        {interactive && (
+                          <span
+                            className="sync-pin-wave"
+                            title="Waveform handle: slide the recording under this pin to put it on the exact hit (the beat stays). Alt = no snapping."
+                            onMouseDown={(e) => handlePinWaveMouseDown(e, at, clip, p)}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                  {interactive && (
+                    <>
+                      <div className="audio-clip-label">{at.name || 'Audio'}</div>
+                      <div className="audio-clip-handle left" onMouseDown={(e) => handleClipTrimStart(e, at, clip, 'left')} />
+                      <div className="audio-clip-handle right" onMouseDown={(e) => handleClipTrimStart(e, at, clip, 'right')} />
+                    </>
+                  )}
+                </div>
+              );
+            });
           })}
 
           {/* Cursor hover rectangle — visible when hovering the timeline */}
@@ -1725,20 +2295,6 @@ export default function Timeline({
             />
           )}
 
-          {/* Chord preview (blinking) */}
-          {chordPreview && selectedBeat !== null && !playing && chordPreview.map((cn, i) => (
-            <div
-              key={`cp-${i}`}
-              className="chord-preview-note"
-              style={{
-                left: beatToX(selectedBeat + (cn.beatOffset || 0), barSubdivisions, cellWidth),
-                top: rowTopPx(cn.stringIndex, cn.fret),
-                width: durationToWidth(selectedBeat + (cn.beatOffset || 0), cn.duration || noteDuration, barSubdivisions, cellWidth),
-                height: rowHeight,
-              }}
-            />
-          ))}
-
           {/* Background track notes (dimmed, non-interactive) */}
           {backgroundNotes.map((note, i) => {
             const topPx = rowTopPx(note.stringIndex, note.fret);
@@ -1759,7 +2315,7 @@ export default function Timeline({
                   pointerEvents: 'none',
                 }}
               >
-                {getNoteName(note.stringIndex, note.fret)}
+                {getNoteLabel(note.stringIndex, note.fret)}
               </div>
             );
           })}
@@ -1810,7 +2366,7 @@ export default function Timeline({
               <div
                 key={i}
                 data-note-index={i}
-                className={`timeline-note ${selectedNotes.has(i) ? 'selected' : ''} ${isPlaying ? 'playing' : ''} ${isGhost ? 'ghost' : ''}`}
+                className={`timeline-note ${selectedNotes.has(i) ? 'selected' : ''} ${isPlaying ? 'playing' : ''} ${isGhost ? 'ghost' : ''} ${note.conf != null && note.conf < 0.45 ? 'draft-weak' : ''}`}
                 style={{
                   left: beatToX(note.beat, barSubdivisions, cellWidth) + 1,
                   top: topPx,
@@ -1822,13 +2378,13 @@ export default function Timeline({
                   opacity: isGhost ? 0.6 : (0.3 + vel * 0.7),
                   boxShadow: isPlaying ? `0 0 12px 4px ${color}, inset 0 0 6px rgba(255,255,255,0.3)` : undefined,
                 }}
-                title={`${isGhost ? '(ghost) ' : ''}${getNoteName(note.stringIndex, note.fret)} (${duration}) vel:${Math.round(vel * 100)}%${hasBend ? ` bend:${note.bend}` : ''}${hasSlide ? ` slide→${note.slideTo}` : ''}`}
+                title={`${isGhost ? '(ghost) ' : ''}${getNoteLabel(note.stringIndex, note.fret)} (${duration}) vel:${Math.round(vel * 100)}%${hasBend ? ` bend:${note.bend}` : ''}${hasSlide ? ` slide→${note.slideTo}` : ''}`}
                 onClick={(e) => handleNoteClick(e, i)}
                 onContextMenu={(e) => handleNoteContextMenu(e, i)}
-                onMouseEnter={() => hoverPreviewNotes && playNote(note.stringIndex, note.fret, 0.15, hoverVolume)}
+                onMouseEnter={() => hoverPreviewNotes && playNote(note.stringIndex, note.fret, 0.15, hoverVolume, previewRef.current.inst, previewRef.current.vol)}
                 onMouseDown={(e) => handleNoteDragStart(e, i)}
               >
-                {isGhost ? 'x' : getNoteName(note.stringIndex, note.fret)}
+                {isGhost ? 'x' : getNoteLabel(note.stringIndex, note.fret)}
                 {hasBend && <span className="note-bend-indicator">↑{note.bend}</span>}
                 {hasSlide && <span className="note-slide-indicator">↗</span>}
                 <div
@@ -1873,6 +2429,32 @@ export default function Timeline({
                 }}
               >
                 {midiToNoteName(newMidi)}
+              </div>
+            );
+          })}
+
+          {/* Armed template: ghost of the notes it would stamp, starting from the hovered row */}
+          {armedTemplate && onPreviewTemplate && hoverPos && !playing && onPreviewTemplate(hoverPos.beat, getMidiNote(hoverPos.stringIndex, hoverPos.fret)).map((p, k) => {
+            const row = midiToPitchRow(p.midi);
+            if (row < 0) return null;
+            return (
+              <div
+                key={`tpl-ghost-${k}`}
+                className="timeline-note"
+                style={{
+                  left: beatToX(p.beat, barSubdivisions, cellWidth) + 1,
+                  top: pitchRowTopPx(row),
+                  width: Math.max(4, durationToWidth(p.beat, p.length, barSubdivisions, cellWidth) - 2),
+                  height: rowHeight,
+                  minHeight: 4,
+                  backgroundColor: 'var(--accent)',
+                  opacity: 0.55,
+                  outline: '1px dashed rgba(255,255,255,.7)',
+                  zIndex: 20,
+                  pointerEvents: 'none',
+                }}
+              >
+                {midiToNoteName(p.midi)}
               </div>
             );
           })}

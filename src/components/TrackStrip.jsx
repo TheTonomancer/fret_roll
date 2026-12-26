@@ -1,27 +1,58 @@
-import { useState } from 'react';
-import { Eye, EyeOff } from 'lucide-react';
+import { useState, useEffect, Fragment } from 'react';
+import Marquee from './Marquee';
+import { Eye, EyeOff, Volume2, VolumeX } from 'lucide-react';
 import { getAllInstruments } from '../utils/audio';
-import { listColorSchemes } from '../utils/storage';
 import ConfirmDialog from './ConfirmDialog';
-import SchemeEditorModal from './SchemeEditorModal';
+import { TrackControls, TrackMenu } from './TrackParts';
 
 export default function TrackStrip({
   tracks, activeTrackId, onSwitchTrack,
   onToggleMute, onToggleSolo, onSetVolume,
   onAddTrack, onDeleteTrack, onDuplicateTrack, onReorderTracks, onRenameTrack,
-  onToggleVisible, onSetBgOpacity, onSetTrackScheme,
-  onLoadAudio, onRemoveAudio,
+  onToggleVisible, onSetBgOpacity, onSetTrackScheme, onSetTrackSetup,
+  trackGroups = [], selectedTrackIds = new Set(), onSelectTrack, onGroupTracks, onUngroupTracks, onRemoveTrackGroup,
+  onToggleTrackGroup, onRenameTrackGroup, onSetTrackGroupColour, onTrackGroupFlag, onTrackGroupSet,
+  onTranscribe, onLearn, onToggleHeat, heatTracks = {}, onTogglePhantomShow, onTogglePhantomEdit,
+  onLoadAudio, missingAudioIds, onRemoveAudio, onSetAudioOptions, onNudgeBpm, onDetectTempo, bpm, onAutoSync, onClearSyncPoints,
   sessionSchemes = {},
 }) {
   const [editingId, setEditingId] = useState(null);
   const [editName, setEditName] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(null);
   const [expanded, setExpanded] = useState(false);
-  const [newSchemeForTrack, setNewSchemeForTrack] = useState(null);
-  const [schemesVersion, setSchemesVersion] = useState(0); // bump to refresh dropdown
   const [dragIndex, setDragIndex] = useState(null);
   const [dragOverIndex, setDragOverIndex] = useState(null);
+  const [ctxMenu, setCtxMenu] = useState(null); // { kind: 'track' | 'group', id, x, y }
 
+  // Selection modifiers: Ctrl/Cmd toggles, Shift selects a range, a plain click selects one track.
+  const clickMode = (e) => (e.ctrlKey || e.metaKey ? 'toggle' : e.shiftKey ? 'range' : 'single');
+  const groupById = (id) => trackGroups.find(g => g.id === id) || null;
+  const isHiddenByGroup = (track) => !!(track.groupId && groupById(track.groupId)?.collapsed);
+  const isFirstOfGroup = (index) => !!tracks[index].groupId && (index === 0 || tracks[index - 1].groupId !== tracks[index].groupId);
+  const askDelete = (t) => {
+    if (selectedTrackIds.size > 1 && selectedTrackIds.has(t.id)) {
+      const sel = tracks.filter(x => selectedTrackIds.has(x.id));
+      const withData = sel.some(x => (x.notes && x.notes.length > 0) || x.audioFileName);
+      if (withData) setConfirmDelete({ id: t.id, name: t.name, message: `Delete ${sel.length} selected tracks?` });
+      else onDeleteTrack(t.id);
+      return;
+    }
+    if ((t.notes && t.notes.length > 0) || t.audioFileName) setConfirmDelete(t);
+    else onDeleteTrack(t.id);
+  };
+  const openTrackMenu = (e, track) => {
+    e.preventDefault();
+    e.stopPropagation();
+    // On a Mac, Ctrl+click is a right-click: here it multi-selects instead (like Cmd+click)
+    if (/Mac|iPhone|iPad/.test(navigator.platform || '') && e.ctrlKey && e.button === 0) { onSelectTrack(track.id, 'toggle'); return; }
+    // right-clicking only opens the menu: it never changes the selection
+    setCtxMenu({ kind: 'track', id: track.id, x: e.clientX, y: e.clientY });
+  };
+  const openGroupMenu = (e, gid) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({ kind: 'group', id: gid, x: e.clientX, y: e.clientY });
+  };
   const startRename = (track) => {
     setEditingId(track.id);
     setEditName(track.name);
@@ -34,15 +65,13 @@ export default function TrackStrip({
     setEditingId(null);
   };
 
-  const allInst = getAllInstruments();
-  // eslint-disable-next-line no-unused-vars
-  const _v = schemesVersion;
-  const schemes = listColorSchemes();
-  const schemeNames = Array.from(new Set([
-    ...Object.keys(schemes),
-    ...Object.keys(sessionSchemes || {}),
-  ]));
+  // Ask the layout to resize the Tracks panel to its content (so the controls are not cut off).
+  useEffect(() => {
+    const t = setTimeout(() => window.dispatchEvent(new Event('guitar-roll-fit-tracks')), 30);
+    return () => clearTimeout(t);
+  }, [expanded, tracks.length]);
 
+  const allInst = getAllInstruments();
   return (
     <div className={`track-panel ${expanded ? 'expanded' : ''}`}>
       {/* Slim header bar — always visible */}
@@ -55,18 +84,61 @@ export default function TrackStrip({
           {expanded ? '▾' : '▸'} Tracks ({tracks.length})
         </button>
         <div className="track-tabs-row">
-          {tracks.map(track => {
+          {tracks.map((track, tIndex) => {
             const isActive = track.id === activeTrackId;
-            return (
-              <button
-                key={track.id}
-                className={`track-tab-mini ${isActive ? 'active' : ''} ${track.muted ? 'muted' : ''}`}
-                onClick={() => onSwitchTrack(track.id)}
+            const grp = track.groupId ? groupById(track.groupId) : null;
+            const pill = grp && isFirstOfGroup(tIndex) ? (
+              <span
+                key={`gpill-${grp.id}`}
+                className={`track-group-pill ${grp.collapsed ? 'collapsed' : ''}`}
+                style={{ '--group-colour': grp.colour }}
+                title={`${grp.name}: click to ${grp.collapsed ? 'expand' : 'collapse'}, right-click for options`}
+                onClick={() => onToggleTrackGroup(grp.id)}
+                onContextMenu={(e) => openGroupMenu(e, grp.id)}
               >
-                {track.name}
-                {track.muted && <span className="track-mini-badge">M</span>}
-                {track.solo && <span className="track-mini-badge solo">S</span>}
+                <span className="track-group-dot" />
+                {grp.name}
+                {grp.collapsed && <span className="track-group-count">{tracks.filter(t => t.groupId === grp.id).length}</span>}
+              </span>
+            ) : null;
+            if (isHiddenByGroup(track)) return pill;
+            return (
+              <Fragment key={track.id}>
+              {pill}
+              <button
+                className={`track-tab-mini ${isActive ? 'active' : ''} ${track.muted ? 'muted' : ''} ${selectedTrackIds.has(track.id) && selectedTrackIds.size > 1 ? 'selected' : ''} ${grp ? 'in-group' : ''}`}
+                style={grp ? { '--group-colour': grp.colour } : undefined}
+                onClick={(e) => onSelectTrack(track.id, clickMode(e))}
+                onContextMenu={(e) => openTrackMenu(e, track)}
+              >
+                <Marquee className="track-tab-name">{track.name}</Marquee>
+                {(() => {
+                  // One speaker icon: on = you will hear this track, off = muted or silenced by another track's solo.
+                  const silencedBySolo = !track.muted && !track.solo && tracks.some(t => t.solo);
+                  const audible = !track.muted && !silencedBySolo;
+                  return (
+                    <span
+                      className={`track-mini-speaker ${audible ? 'on' : 'off'}`}
+                      role="button"
+                      title={track.muted ? 'Muted — click to unmute' : silencedBySolo ? 'Silent: another track is soloed — click to mute' : 'Click to mute'}
+                      onClick={(e) => { e.stopPropagation(); onToggleMute(track.id); }}
+                    >
+                      {audible ? <Volume2 size={14} /> : <VolumeX size={14} />}
+                    </span>
+                  );
+                })()}
+                <span
+                  className="track-mini-x"
+                  role="button"
+                  title="Delete track"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if ((track.notes && track.notes.length > 0) || track.audioFileName) setConfirmDelete(track);
+                    else onDeleteTrack(track.id);
+                  }}
+                >×</span>
               </button>
+              </Fragment>
             );
           })}
           <button className="track-add-btn-mini" onClick={onAddTrack} title="Add track">+</button>
@@ -79,16 +151,53 @@ export default function TrackStrip({
           {tracks.map((track, index) => {
             const isActive = track.id === activeTrackId;
             const instLabel = allInst[track.instrument]?.label || track.instrument;
-            return (
+            const grp = track.groupId ? groupById(track.groupId) : null;
+            const members = grp ? tracks.filter(t => t.groupId === grp.id) : [];
+            const header = grp && isFirstOfGroup(index) ? (
               <div
-                key={track.id}
-                className={`track-row ${isActive ? 'active' : ''} ${track.muted ? 'muted' : ''} ${dragOverIndex === index ? 'drag-over' : ''}`}
-                onClick={() => onSwitchTrack(track.id)}
-                draggable
-                onDragStart={(e) => {
-                  setDragIndex(index);
-                  e.dataTransfer.effectAllowed = 'move';
-                }}
+                key={`ghead-${grp.id}`}
+                className="track-group-header"
+                style={{ '--group-colour': grp.colour }}
+                onContextMenu={(e) => openGroupMenu(e, grp.id)}
+              >
+                <button className="track-group-caret" onClick={() => onToggleTrackGroup(grp.id)} title={grp.collapsed ? 'Expand group' : 'Collapse group'}>
+                  {grp.collapsed ? '▸' : '▾'}
+                </button>
+                <span className="track-group-dot" />
+                <span
+                  className="track-group-name"
+                  title="Double-click to rename"
+                  onDoubleClick={() => { const n = window.prompt('Group name', grp.name); if (n && n.trim()) onRenameTrackGroup(grp.id, n.trim()); }}
+                >{grp.name}</span>
+                <span className="track-group-count">{members.length} tracks</span>
+                <button
+                  className={`track-btn-lg ${members.every(t => t.muted) ? 'active-red' : ''}`}
+                  onClick={() => onTrackGroupFlag(grp.id, 'muted')}
+                  title="Mute / unmute the whole group"
+                >M</button>
+                <button
+                  className={`track-btn-lg ${members.every(t => t.solo) ? 'active-yellow' : ''}`}
+                  onClick={() => onTrackGroupFlag(grp.id, 'solo')}
+                  title="Solo the whole group"
+                >S</button>
+                <label className="track-group-sl" title="Volume of the whole group (the balance between its tracks is kept)">
+                  Vol
+                  <input type="range" className="track-slider track-group-slider" min={0} max={100}
+                    value={Math.round(Math.max(...members.map(t => t.volume)) * 100)}
+                    onChange={(e) => onTrackGroupSet && onTrackGroupSet(grp.id, 'volume', Number(e.target.value) / 100)} />
+                </label>
+                <button className="track-btn-lg" onClick={() => onRemoveTrackGroup(grp.id)} title="Ungroup these tracks (Ctrl+Shift+G)">Ungroup</button>
+              </div>
+            ) : null;
+            if (isHiddenByGroup(track)) return header;
+            return (
+              <Fragment key={track.id}>
+              {header}
+              <div
+                className={`track-row ${isActive ? 'active' : ''} ${track.muted ? 'muted' : ''} ${dragOverIndex === index ? 'drag-over' : ''} ${selectedTrackIds.has(track.id) && selectedTrackIds.size > 1 ? 'selected' : ''} ${grp ? 'in-group' : ''}`}
+                style={grp ? { '--group-colour': grp.colour } : undefined}
+                onClick={(e) => onSelectTrack(track.id, clickMode(e))}
+                onContextMenu={(e) => openTrackMenu(e, track)}
                 onDragOver={(e) => {
                   e.preventDefault();
                   e.dataTransfer.dropEffect = 'move';
@@ -105,6 +214,18 @@ export default function TrackStrip({
                 }}
                 onDragEnd={() => { setDragIndex(null); setDragOverIndex(null); }}
               >
+                <span
+                  className="track-row-grip"
+                  draggable
+                  title="Drag to reorder this track"
+                  onClick={(e) => e.stopPropagation()}
+                  onDragStart={(e) => {
+                    setDragIndex(index);
+                    e.dataTransfer.effectAllowed = 'move';
+                    const row = e.currentTarget.closest('.track-row');
+                    if (row) e.dataTransfer.setDragImage(row, 12, 12);
+                  }}
+                >⠿</span>
                 <div className="track-row-name">
                   {editingId === track.id ? (
                     <input
@@ -121,174 +242,49 @@ export default function TrackStrip({
                       autoFocus
                     />
                   ) : (
-                    <span
+                    <Marquee
                       className="track-row-name-text"
                       onDoubleClick={(e) => { e.stopPropagation(); startRename(track); }}
                     >
                       {track.name}
-                    </span>
+                    </Marquee>
                   )}
                   <span className="track-row-inst">{instLabel}</span>
                 </div>
 
                 <div className="track-row-controls">
-                  <button
-                    className={`track-btn-lg ${track.muted ? 'active-red' : ''}`}
-                    onClick={(e) => { e.stopPropagation(); onToggleMute(track.id); }}
-                    title="Mute"
-                  >M</button>
-                  <button
-                    className={`track-btn-lg ${track.solo ? 'active-yellow' : ''}`}
-                    onClick={(e) => { e.stopPropagation(); onToggleSolo(track.id); }}
-                    title="Solo"
-                  >S</button>
-                  {!isActive && onToggleVisible && (
-                    <button
-                      className={`track-btn-lg ${track.visible === false ? 'active-red' : ''}`}
-                      onClick={(e) => { e.stopPropagation(); onToggleVisible(track.id); }}
-                      title={track.visible === false ? 'Show ghost notes' : 'Hide ghost notes'}
-                    >
-                      {track.visible === false ? <EyeOff size={14} /> : <Eye size={14} />}
-                    </button>
-                  )}
-
-                  <div className="track-slider-group">
-                    <label className="track-slider-label">Vol</label>
-                    <input
-                      type="range"
-                      className="track-slider"
-                      min={0}
-                      max={100}
-                      value={Math.round(track.volume * 100)}
-                      onChange={(e) => { e.stopPropagation(); onSetVolume(track.id, Number(e.target.value) / 100); }}
-                      onClick={(e) => e.stopPropagation()}
-                    />
-                    <span className="track-slider-val">{Math.round(track.volume * 100)}%</span>
-                  </div>
-
-                  {!isActive && onSetBgOpacity && track.visible !== false && (
-                    <div className="track-slider-group">
-                      <label className="track-slider-label">Opacity</label>
-                      <input
-                        type="range"
-                        className="track-slider track-slider-ghost"
-                        min={5}
-                        max={100}
-                        value={Math.round((track.bgOpacity ?? 0.2) * 100)}
-                        onChange={(e) => { e.stopPropagation(); onSetBgOpacity(track.id, Number(e.target.value) / 100); }}
-                        onClick={(e) => e.stopPropagation()}
-                      />
-                      <span className="track-slider-val">{Math.round((track.bgOpacity ?? 0.2) * 100)}%</span>
-                    </div>
-                  )}
-
-                  {onSetTrackScheme && (
-                    <div className="track-slider-group">
-                      <label className="track-slider-label">Scheme</label>
-                      <select
-                        className="track-scheme-select"
-                        value={track.schemeName || ''}
-                        onChange={(e) => {
-                          if (e.target.value === '__new__') {
-                            setNewSchemeForTrack(track.id);
-                          } else {
-                            onSetTrackScheme(track.id, e.target.value || null);
-                          }
-                        }}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <option value="">Default</option>
-                        {schemeNames.map(name => (
-                          <option key={name} value={name}>{name}</option>
-                        ))}
-                        <option value="__new__">+ New Scheme...</option>
-                      </select>
-                    </div>
-                  )}
-
-                  {track.type === 'audio' && track.audioFileName ? (
-                    <div className="track-slider-group">
-                      <span className="track-slider-label" style={{ color: '#3498db' }} title={track.audioFileName}>
-                        🎵 {track.audioFileName.length > 12 ? track.audioFileName.slice(0, 12) + '…' : track.audioFileName}
-                      </span>
-                      <button
-                        className="track-btn-lg"
-                        onClick={(e) => { e.stopPropagation(); onRemoveAudio(track.id); }}
-                        title="Remove audio"
-                        style={{ color: '#e74c3c', fontSize: 11 }}
-                      >✕</button>
-                    </div>
-                  ) : (
-                    <button
-                      className="track-btn-lg"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const input = document.createElement('input');
-                        input.type = 'file';
-                        input.accept = '.wav,.mp3,.aiff,.aif';
-                        input.onchange = () => {
-                          if (input.files[0]) onLoadAudio(track.id, input.files[0]);
-                        };
-                        input.click();
-                      }}
-                      title="Load audio file"
-                      style={{ color: '#3498db', fontSize: 11 }}
-                    >🎵</button>
-                  )}
-
-                  <button
-                    className="track-btn-lg"
-                    onClick={(e) => { e.stopPropagation(); onDuplicateTrack(track.id); }}
-                    title="Duplicate track"
-                    style={{ color: '#8bc34a' }}
-                  >⧉</button>
+                  <TrackControls
+                    track={track} isActive={isActive}
+                    onToggleMute={onToggleMute} onToggleSolo={onToggleSolo} onSetVolume={onSetVolume}
+                    onToggleVisible={onToggleVisible} onSetBgOpacity={onSetBgOpacity} onSetTrackScheme={onSetTrackScheme} onSetTrackSetup={onSetTrackSetup}
+                    sessionSchemes={sessionSchemes} missingAudioIds={missingAudioIds} onLoadAudio={onLoadAudio}
+                    onSetAudioOptions={onSetAudioOptions} onNudgeBpm={onNudgeBpm} onDetectTempo={onDetectTempo} bpm={bpm}
+                    onAutoSync={onAutoSync} onClearSyncPoints={onClearSyncPoints}
+                  />
                 </div>
 
-                <button
-                  style={{
-                    background: '#3a1a1a',
-                    color: '#e74c3c',
-                    border: '1px solid #e74c3c',
-                    borderRadius: 4,
-                    padding: '4px 8px',
-                    fontSize: 12,
-                    fontWeight: 'bold',
-                    cursor: 'pointer',
-                    flexShrink: 0,
-                    marginLeft: 'auto',
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (track.notes && track.notes.length > 0) {
-                      setConfirmDelete(track);
-                    } else {
-                      onDeleteTrack(track.id);
-                    }
-                  }}
-                  title="Delete track"
-                >DEL</button>
               </div>
+              </Fragment>
             );
           })}
-          <button className="track-add-btn" onClick={onAddTrack} title="Add track">+ Add Track</button>
         </div>
       )}
 
+      <TrackMenu
+        menu={ctxMenu} onClose={() => setCtxMenu(null)} tracks={tracks} trackGroups={trackGroups} selectedTrackIds={selectedTrackIds}
+        onGroupTracks={onGroupTracks} onUngroupTracks={onUngroupTracks} onDuplicateTrack={onDuplicateTrack}
+        onLoadAudio={onLoadAudio} missingAudioIds={missingAudioIds} onTranscribe={onTranscribe} onLearn={onLearn}
+        onTogglePhantomShow={onTogglePhantomShow} onTogglePhantomEdit={onTogglePhantomEdit} onToggleHeat={onToggleHeat} heatTracks={heatTracks} onRemoveAudio={onRemoveAudio} onAskDelete={askDelete}
+        onRename={(id) => { const t = tracks.find(x => x.id === id); if (t) startRename(t); if (!expanded) setExpanded(true); }}
+        onRenameTrackGroup={onRenameTrackGroup} onToggleTrackGroup={onToggleTrackGroup}
+        onSetTrackGroupColour={onSetTrackGroupColour} onRemoveTrackGroup={onRemoveTrackGroup}
+      />
+
       {confirmDelete && (
         <ConfirmDialog
-          message={`Delete track "${confirmDelete.name}" with ${confirmDelete.notes.length} note${confirmDelete.notes.length !== 1 ? 's' : ''}?`}
+          message={confirmDelete.message || (confirmDelete.notes?.length ? `Delete track "${confirmDelete.name}" with ${confirmDelete.notes.length} note${confirmDelete.notes.length !== 1 ? 's' : ''}?` : `Delete track "${confirmDelete.name}"?`)}
           onConfirm={() => { onDeleteTrack(confirmDelete.id); setConfirmDelete(null); }}
           onCancel={() => setConfirmDelete(null)}
-        />
-      )}
-      {newSchemeForTrack && (
-        <SchemeEditorModal
-          onSave={(name) => {
-            onSetTrackScheme(newSchemeForTrack, name);
-            setNewSchemeForTrack(null);
-            setSchemesVersion(v => v + 1);
-          }}
-          onCancel={() => setNewSchemeForTrack(null)}
         />
       )}
     </div>

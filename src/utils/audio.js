@@ -1,12 +1,6 @@
-// Guitar note frequencies for standard tuning (E2 A2 D3 G3 B3 E4)
-const STRING_OPEN_NOTES = [
-  { note: 'E2', freq: 82.41 },
-  { note: 'A2', freq: 110.0 },
-  { note: 'D3', freq: 146.83 },
-  { note: 'G3', freq: 196.0 },
-  { note: 'B3', freq: 246.94 },
-  { note: 'E4', freq: 329.63 },
-];
+import { OPEN_STRING_MIDI } from './pitchMap';
+import { isUltrabox, playUltraboxNote, loadUltrabox, ULTRABOX_INSTRUMENTS, loadCustomUltrabox } from './ultrabox';
+
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -37,19 +31,24 @@ function getMasterOut() {
   return masterOut;
 }
 
+// A track with its own set-up is played with that tuning: wrap the call in withTuning(tuning, () => playNoteAtTime(...)).
+let tuningOverride = null;
+export function withTuning(tuning, fn) {
+  const prev = tuningOverride;
+  tuningOverride = tuning || null;
+  try { return fn(); } finally { tuningOverride = prev; }
+}
 export function getNoteFrequency(stringIndex, fret) {
-  const openFreq = STRING_OPEN_NOTES[stringIndex].freq;
-  return openFreq * Math.pow(2, fret / 12);
+  return 440 * Math.pow(2, ((tuningOverride || OPEN_STRING_MIDI)[stringIndex] + fret - 69) / 12);
 }
 
+import { displayName } from './noteNames';
+// The name to SHOW (sharp or flat, as chosen in Settings); getNoteName stays sharp for lookups.
+export function getNoteLabel(stringIndex, fret) { return displayName(getNoteName(stringIndex, fret)); }
+
 export function getNoteName(stringIndex, fret) {
-  const openNote = STRING_OPEN_NOTES[stringIndex].note;
-  const noteName = openNote.slice(0, -1);
-  const octave = parseInt(openNote.slice(-1));
-  const noteIndex = NOTE_NAMES.indexOf(noteName);
-  const newIndex = (noteIndex + fret) % 12;
-  const newOctave = octave + Math.floor((noteIndex + fret) / 12);
-  return NOTE_NAMES[newIndex] + newOctave;
+  const midi = OPEN_STRING_MIDI[stringIndex] + fret;
+  return NOTE_NAMES[((midi % 12) + 12) % 12] + (Math.floor(midi / 12) - 1);
 }
 
 // ===== Instrument definitions =====
@@ -97,6 +96,9 @@ export function getAllInstruments() {
   Object.entries(custom).forEach(([id, p]) => {
     all[id] = { label: p.name || id };
   });
+  // UltraBox presets, grouped by category in the picker
+  ULTRABOX_INSTRUMENTS.forEach(u => { all[u.id] = { label: u.name, group: `UltraBox · ${u.cat}` }; });
+  loadCustomUltrabox().forEach(c => { all[c.id] = { label: c.name, group: 'UltraBox · My instruments' }; });
   return all;
 }
 
@@ -729,10 +731,16 @@ function applyPitchEffects(oscs, freq, startTime, duration, note) {
   }
 }
 
+const midiOf = (stringIndex, fret) => Math.round(69 + 12 * Math.log2(getNoteFrequency(stringIndex, fret) / 440));
+
 export function playNote(stringIndex, fret, duration = 0.5, velocity = 0.8, instrument, volume = 1) {
   const ctx = getAudioContext();
   const inst = instrument || currentInstrument;
   const gain = 0.3 * velocity * volume;
+  if (isUltrabox(inst)) {
+    playUltraboxNote(ctx, getMasterOut(), inst, midiOf(stringIndex, fret), ctx.currentTime, duration, gain);
+    return;
+  }
   if (inst === 'drums') {
     synthDrum(ctx, stringIndex, ctx.currentTime, gain);
     return;
@@ -756,8 +764,21 @@ export function playNoteAtTime(stringIndex, fret, startTime, duration = 0.3, vel
     synthDrum(ctx, stringIndex, startTime, gain);
     return;
   }
+  if (isUltrabox(inst)) {
+    const slide = noteProps && noteProps.slideTo != null ? noteProps.slideTo - fret : 0;
+    playUltraboxNote(ctx, getMasterOut(), inst, midiOf(stringIndex, fret), startTime, duration, gain, noteProps, slide);
+    return;
+  }
   const freq = getNoteFrequency(stringIndex, fret);
   playSynth(ctx, freq, startTime, duration, gain, inst, noteProps);
+}
+
+// Metronome volume (0-1.5, 1 = the original loudness), remembered between sessions.
+let clickVolume = (() => { try { const v = parseFloat(localStorage.getItem('guitar-roll-metronome-volume')); return Number.isFinite(v) ? Math.min(1.5, Math.max(0, v)) : 1; } catch { return 1; } })();
+export const getClickVolume = () => clickVolume;
+export function setClickVolume(v) {
+  clickVolume = Math.min(1.5, Math.max(0, v));
+  try { localStorage.setItem('guitar-roll-metronome-volume', String(clickVolume)); } catch { /* ignore */ }
 }
 
 export function playClickAtTime(time, accent = false) {
@@ -772,7 +793,7 @@ export function playClickAtTime(time, accent = false) {
   osc2.type = 'sine';
   osc2.frequency.setValueAtTime(accent ? 3000 : 2000, time);
 
-  const volume = accent ? 0.5 : 0.3;
+  const volume = (accent ? 0.5 : 0.3) * clickVolume;
   const dur = accent ? 0.06 : 0.04;
   gainNode.gain.setValueAtTime(0, time);
   gainNode.gain.linearRampToValueAtTime(volume, time + 0.001);
@@ -788,3 +809,6 @@ export function playClickAtTime(time, accent = false) {
 }
 
 export { getAudioContext, getMasterOut };
+
+// Start loading the UltraBox engine (when an UltraBox instrument is chosen or a session uses one).
+export { loadUltrabox };

@@ -1,11 +1,41 @@
-import { NUM_STRINGS, NUM_FRETS } from './constants';
+import { NUM_STRINGS, NUM_FRETS, FRET_DOTS, DOUBLE_DOTS, setNumStrings, setFretboardShape } from './constants';
 
 // Open string MIDI values: E2=40, A2=45, D3=50, G3=55, B3=59, E4=64
-const OPEN_STRING_MIDI = [40, 45, 50, 55, 59, 64];
-const TOTAL_FRETS = NUM_FRETS + 1; // 0..25
+let TOTAL_FRETS = NUM_FRETS + 1; // 0..NUM_FRETS
+let MAX_POSITION = Math.max(0, NUM_FRETS - 4);
+export const STANDARD_TUNING = [40, 45, 50, 55, 59, 64];
+// Mutated in place when the tuning changes, so every importer sees the current strings.
+export const OPEN_STRING_MIDI = (() => {
+  try {
+    const t = JSON.parse(localStorage.getItem('guitar-roll-tuning'));
+    if (Array.isArray(t) && t.length >= 1 && t.length <= 12 && t.every(v => Number.isInteger(v) && v >= 12 && v <= 96)) return t.slice();
+  } catch { /* ignore */ }
+  return STANDARD_TUNING.slice();
+})();
+setNumStrings(OPEN_STRING_MIDI.length);
+// Standard inlay dots for a neck of this length: 3 5 7 9, double at 12, and the same again every octave.
+export function defaultDots(frets) {
+  const dots = [], doubles = [];
+  for (let oct = 0; oct * 12 < frets; oct++) {
+    [3, 5, 7, 9, 12].forEach((d) => { const f = oct * 12 + d; if (f <= frets) { dots.push(f); if (d === 12) doubles.push(f); } });
+  }
+  return { dots, doubles };
+}
+// Saved fretboard shape (the app default; projects carry their own)
+(() => {
+  try {
+    const sh = JSON.parse(localStorage.getItem('guitar-roll-fretboard'));
+    if (sh && Number.isInteger(sh.frets) && sh.frets >= 5 && sh.frets <= 48 && Array.isArray(sh.dots) && Array.isArray(sh.doubles)) {
+      setFretboardShape(sh.frets, sh.dots.filter(Number.isInteger), sh.doubles.filter(Number.isInteger));
+      TOTAL_FRETS = NUM_FRETS + 1; MAX_POSITION = Math.max(0, NUM_FRETS - 4);
+    }
+  } catch { /* ignore */ }
+})();
+export const getFretboardShape = () => ({ frets: NUM_FRETS, dots: FRET_DOTS.slice(), doubles: DOUBLE_DOTS.slice() });
+export const getTuning = () => OPEN_STRING_MIDI.slice();
 
-const MAX_POSITION = Math.max(0, NUM_FRETS - 4);
 
+import { displayName } from './noteNames';
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
 export function getMidiNote(stringIndex, fret) {
@@ -15,21 +45,45 @@ export function getMidiNote(stringIndex, fret) {
 export function midiToNoteName(midi) {
   const note = NOTE_NAMES[midi % 12];
   const octave = Math.floor(midi / 12) - 1;
-  return note + octave;
+  return displayName(note + octave);
 }
 
-// Build sorted list of all unique MIDI notes producible
-const allMidi = new Set();
-for (let s = 0; s < NUM_STRINGS; s++) {
-  for (let f = 0; f < TOTAL_FRETS; f++) {
-    allMidi.add(getMidiNote(s, f));
-  }
-}
-export const PITCH_LIST = [...allMidi].sort((a, b) => a - b);
-export const TOTAL_PITCH_ROWS = PITCH_LIST.length;
-
+// Sorted list of all unique MIDI notes the strings can produce (rebuilt when the tuning changes)
+export let PITCH_LIST = [];
+export let TOTAL_PITCH_ROWS = 0;
 const midiToRowMap = new Map();
-PITCH_LIST.forEach((midi, i) => midiToRowMap.set(midi, i));
+function rebuildPitchList() {
+  const all = new Set();
+  for (let s = 0; s < OPEN_STRING_MIDI.length; s++) {
+    for (let f = 0; f < TOTAL_FRETS; f++) all.add(getMidiNote(s, f));
+  }
+  PITCH_LIST = [...all].sort((a, b) => a - b);
+  TOTAL_PITCH_ROWS = PITCH_LIST.length;
+  midiToRowMap.clear();
+  PITCH_LIST.forEach((midi, i) => midiToRowMap.set(midi, i));
+}
+rebuildPitchList();
+
+// Change the number of frets and the inlay dots.
+export function setFretboard(frets, dots, doubles, persist = true) {
+  setFretboardShape(frets, dots, doubles);
+  TOTAL_FRETS = NUM_FRETS + 1; MAX_POSITION = Math.max(0, NUM_FRETS - 4);
+  rebuildPitchList();
+  if (persist) { try { localStorage.setItem('guitar-roll-fretboard', JSON.stringify({ frets, dots, doubles })); } catch { /* ignore */ } }
+}
+
+// Change the tuning (MIDI numbers, lowest string first); the number of strings follows its length.
+export function setTuning(next, persist = true) {
+  OPEN_STRING_MIDI.splice(0, OPEN_STRING_MIDI.length, ...next);
+  setNumStrings(OPEN_STRING_MIDI.length);
+  rebuildPitchList();
+  if (persist) { try { localStorage.setItem('guitar-roll-tuning', JSON.stringify(OPEN_STRING_MIDI)); } catch { /* ignore */ } }
+}
+
+// The main set-up's tuning (tracks without their own set-up follow it). The live OPEN_STRING_MIDI is the ACTIVE track's.
+let MAIN_TUNING = OPEN_STRING_MIDI.slice();
+export const setMainTuning = (t) => { MAIN_TUNING = t.slice(); };
+export const trackTuning = (track) => (track && track.setup && track.setup.tuning) || MAIN_TUNING;
 
 export function midiToPitchRow(midi) {
   return midiToRowMap.get(midi) ?? -1;

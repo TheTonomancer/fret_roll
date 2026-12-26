@@ -1,22 +1,12 @@
 import { compressToEncodedURIComponent, decompressFromEncodedURIComponent } from 'lz-string';
+import { getTuning, getFretboardShape } from './pitchMap';
 import { NUM_BARS, SUBDIVISIONS, BPM } from './constants';
 import { loadCustomPresets } from './audio';
 
 const STORAGE_KEY = 'guitar-roll-sessions';
 const SCHEMES_KEY = 'guitar-roll-color-schemes';
-const CHORDS_KEY = 'guitar-roll-chord-library';
 const AUTOSAVE_KEY = 'guitar-roll-autosave';
 const SESSION_SCHEME_STATE_KEY = 'guitar-roll-session-scheme-state';
-
-// --- Chord library ---
-export function loadChordLibrary() {
-  try { return JSON.parse(localStorage.getItem(CHORDS_KEY)) || []; }
-  catch { return []; }
-}
-
-export function saveChordLibrary(chords) {
-  localStorage.setItem(CHORDS_KEY, JSON.stringify(chords));
-}
 
 // --- Autosave ---
 export function loadAutosave() {
@@ -75,12 +65,19 @@ export function getSessionState(appState) {
     rhythmUnit: appState.rhythmUnit,
     rhythmMult: appState.rhythmMult,
     markers: appState.markers,
+    timeSignature: appState.timeSignature,
+    songs: appState.songs,
+    songGroups: appState.songGroups,
+    trackGroups: appState.trackGroups,
+    activeSongId: appState.activeSongId,
     metronome: appState.metronome,
     barSubdivisions: appState.barSubdivisions,
     globalScheme: appState.sessionScheme || null,
     sessionSchemes: getSessionSchemes(appState),
     synthPresets: loadCustomPresets(),
-    chordLibrary: loadChordLibrary(),
+    // The MAIN set-up (tracks without their own follow it), not whatever the open track happens to show.
+    tuning: appState.mainSetup ? appState.mainSetup.tuning.slice() : getTuning(),
+    fretboard: appState.mainSetup ? { frets: appState.mainSetup.frets, dots: appState.mainSetup.dots.slice(), doubles: appState.mainSetup.doubles.slice() } : getFretboardShape(),
   };
 }
 
@@ -164,6 +161,10 @@ export function deleteColorScheme(name) {
 }
 
 // --- File export/import ---
+// Returns 'picker' (the system save dialog was used), 'download' (the browser downloaded it with the
+// suggested name) or 'cancelled'. Chromium browsers (Chrome, Edge, Arc, ... on Mac and Windows) open
+// the native save dialog; Safari and Firefox have no such API, so the browser's own download
+// settings decide whether you get asked where to save.
 export async function exportToFile(state, suggestedFilename = 'guitar-roll-session.json') {
   // Try using File System Access API for save dialog
   if ('showSaveFilePicker' in window) {
@@ -178,22 +179,28 @@ export async function exportToFile(state, suggestedFilename = 'guitar-roll-sessi
       const writable = await fileHandle.createWritable();
       await writable.write(JSON.stringify(state, null, 2));
       await writable.close();
-      return;
+      return 'picker';
     } catch (err) {
       // User cancelled the dialog
-      if (err.name === 'AbortError') return;
+      if (err.name === 'AbortError') return 'cancelled';
     }
   }
-  
-  // Fallback to traditional download for browsers without File System Access API
+
+  // No save dialog API (Safari, Firefox): hand the file to the browser with the suggested name.
   const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = suggestedFilename;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000); // Safari needs the URL to outlive the click
+  return 'download';
 }
+
+// Shown after a download that did not go through a save dialog.
+export const DOWNLOAD_HINT = 'Saved to your Downloads folder. To choose the name and place each time: Safari > Settings > General > File download location > Ask for each download (Firefox: Settings > General > Downloads > Always ask where to save files).';
 // Note: This function becomes async, so also needs the call in SettingsModal.jsx to be async
 
 export function importFromFile() {
@@ -234,6 +241,33 @@ export function stateToUrl(state) {
   const json = JSON.stringify(urlState);
   const compressed = compressToEncodedURIComponent(json);
   return window.location.origin + window.location.pathname + '#s=' + compressed;
+}
+
+// --- Live URL sync (each tab keeps its own session in the address bar) ---
+// Lean variant of the share state: global libraries (synth presets, chord
+// library) are per-browser, not per-session, so they stay out of the URL.
+const MAX_LIVE_HASH_LENGTH = 100000;
+
+export function stateToHash(state) {
+  const { synthPresets, chordLibrary, colorSchemes, ...lean } = state;
+  return '#s=' + compressToEncodedURIComponent(JSON.stringify(lean));
+}
+
+// Writes the session into the current tab's URL without adding history entries.
+// Returns false (and clears the hash) when the session is too big for a URL,
+// so a reload starts blank; the session is still recoverable from Settings > Autosave.
+export function writeStateToUrl(state) {
+  try {
+    const hash = stateToHash(state);
+    if (hash.length > MAX_LIVE_HASH_LENGTH) {
+      if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      return false;
+    }
+    if (window.location.hash !== hash) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search + hash);
+    }
+    return true;
+  } catch { return false; }
 }
 
 export function stateFromUrl() {

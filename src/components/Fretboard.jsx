@@ -1,29 +1,127 @@
 import { getMidiNote, getComboForPosition } from '../utils/pitchMap';
-import { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect, useLayoutEffect } from 'react';
 import { NUM_STRINGS, NUM_FRETS, FRET_DOTS, DOUBLE_DOTS, CELL_WIDTH, SUBDIVISIONS } from '../utils/constants';
-import { playNote, getNoteName } from '../utils/audio';
+import { playNote, getNoteLabel } from '../utils/audio';
 import { matchesHotkey, formatHotkey } from '../utils/hotkeys';
 import { createAutoPan } from '../utils/autoPan';
 import { beatToX as beatToXUtil } from '../utils/barLayout';
 
 // totalBeats passed as prop (totalBeats)
 
-const PADDING_LEFT = 12;
-const PADDING_RIGHT = 8;
+// Animated note flashes during playback (see utils/noteFade.js). It redraws itself every frame while
+// playing and reads the continuous playhead from a ref, so it never waits on the app's renders.
+function FadeLayer({ notes, playing, playheadBeatRef, tempoMap, factor, getNoteColor, cellCenterPx, PADDING_LEFT, PADDING_RIGHT, openDots = true }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!playing) return undefined;
+    let raf;
+    const tick = () => { setTick(t => (t + 1) % 1e9); raf = requestAnimationFrame(tick); };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [playing]);
+  const beat = playheadBeatRef?.current;
+  if (!playing || beat == null || !tempoMap) return null;
+  const nowSec = tempoMap.liveSec(beat);
+  const lit = new Map(); // one flash per string/fret: the brightest
+  for (const n of notes) {
+    if (n.ghost || n.beat > beat + 1e-6) continue;
+    const dur = n.duration || 1;
+    if (n.beat + dur + 12 < beat) continue; // long gone
+    const onset = tempoMap.liveSec(n.beat);
+    const env = noteEnvelope(nowSec - onset, tempoMap.liveSec(n.beat + dur) - onset, factor);
+    if (env < 0.02) continue;
+    const key = `${n.stringIndex}-${n.fret}`;
+    const prev = lit.get(key);
+    if (!prev || env > prev.env) lit.set(key, { note: n, env });
+  }
+  const nutTop = cellCenterPx(1) - cellCenterPx(0); // one fret cell = where the nut is
+  return [...lit.values()].map(({ note, env }) => {
+    const color = getNoteColor(note);
+    const left = `${PADDING_LEFT + (note.stringIndex / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}%`;
+    const top = cellCenterPx(note.fret);
+    const thickness = NUM_STRINGS - note.stringIndex;
+    return (
+      <div key={`fade-${note.stringIndex}-${note.fret}`} style={{ pointerEvents: 'none' }}>
+        {note.fret === 0 && (
+          <>
+            <div style={{ position: 'absolute', left, top: 0, height: nutTop, width: Math.max(3, thickness * 1.2), background: color, opacity: env, boxShadow: `0 0 ${16 * env}px ${5 * env}px ${color}`, transform: 'translateX(-50%)', borderRadius: 2, zIndex: 2 }} />
+            <div style={{ position: 'absolute', left, top: nutTop, bottom: 0, width: Math.max(1.5, thickness * 0.5), background: color, opacity: env, boxShadow: `0 0 ${16 * env}px ${5 * env}px ${color}`, transform: 'translateX(-50%)', zIndex: 2 }} />
+          </>
+        )}
+        {(openDots || note.fret > 0) && (
+          <>
+            <div style={{ position: 'absolute', left, top, width: 38, height: 18, borderRadius: 9, background: '#000', opacity: env, transform: 'translate(-50%, -50%) rotate(-50deg)', zIndex: 2 }} />
+            <div style={{ position: 'absolute', left, top, width: 60, height: 30, borderRadius: '50%', background: color, filter: 'blur(14px)', opacity: 0.8 * env, transform: 'translate(-50%, -50%)', zIndex: 5 }} />
+            <div style={{ position: 'absolute', left, top, width: 32, height: 12, borderRadius: 6, background: color, opacity: Math.min(1, env * 1.15), boxShadow: `0 0 ${10 * env}px ${3 * env}px ${color}`, transform: `translate(-50%, -50%) rotate(-50deg) scale(${0.9 + 0.2 * env})`, zIndex: 7 }} />
+          </>
+        )}
+      </div>
+    );
+  });
+}
+
+
+import { noteEnvelope } from '../utils/noteFade';
+
+// Fixed pixel gutters either side of the strings (left: fret markers, right: fret numbers), so
+// resizing the panel never pushes the strings into the numbers. Converted to percentages inside
+// the component from the measured width.
+const LEFT_GUTTER_PX = 42;
+const RIGHT_GUTTER_PX = 44;            // room for two-digit fret numbers
+const RIGHT_GUTTER_NO_NUMBERS_PX = 16; // when the numbers are turned off
 const BASE_FRET_HEIGHT = 40; // pixels per fret cell at zoom 1
 
-// Total cells = NUM_FRETS + 1 (fret 0 is open string, frets 1..NUM_FRETS are normal)
-const TOTAL_CELLS = NUM_FRETS + 1;
 
 
 
-export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, onDurationChange, onBeatChange, saveSnapshot, commitDrag, freeMode = false, totalBeats, activeNotes = [], backgroundActiveNotes = [], playingNotes = [], stringColors, getNoteColor, hoveredNote, setHoveredNote, hotkeys, hoverPreview = false, hoverVolume = 0.3, snapUnit = 1, fretboardZoom = 1, setFretboardZoom, voicingPreview, fingeringMode = false, onExitFingeringMode, onDeleteNote, notes = [], selectedBeat, selectedNotes, setSelectedNotes, autoScroll, hoverPill, timelineBodyRef, timelineZoom = 1, barSubdivisions = 4, position = 0, setPosition, setPlayheadPreview, setSelectedBeat, fretboardAutoForward = false, swing, swungDisplay }) {
+export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, onDurationChange, onBeatChange, saveSnapshot, commitDrag, freeMode = false, totalBeats, activeNotes = [], selectedExtraNotes = [], backgroundActiveNotes = [], playingNotes = [], playheadBeatRef = null, tempoMap = null, noteFadeFactor = 1, showFretNumbers = true, highlightPosition = true, openDots = true, openScroll = true, stringColors, getNoteColor, hoveredNote, setHoveredNote, hotkeys, hoverPreview = false, onGroupEdit, hoverVolume = 0.3, previewInstrument, previewVolume = 1, snapUnit = 1, fretboardZoom = 1, setFretboardZoom, voicingPreview, onDeleteNote, onDeleteNotes, notes = [], selectedBeat, selectedNotes, setSelectedNotes, autoScroll, hoverPill, timelineBodyRef, timelineZoom = 1, barSubdivisions = 4, position = 0, setPosition, setPlayheadPreview, setSelectedBeat, fretboardAutoForward = false, swing, swungDisplay, playing = false, positionMode = false, positionModeValue = null }) {
+  const previewRef = useRef({}); previewRef.current = { inst: previewInstrument, vol: previewVolume };
+  const TOTAL_CELLS = NUM_FRETS + 1; // fret 0 is the open string; follows the set-up
   const FRET_HEIGHT = BASE_FRET_HEIGHT * fretboardZoom;
   const GRID_HEIGHT = TOTAL_CELLS * FRET_HEIGHT;
   const cellTopPx = (cell) => cell * FRET_HEIGHT;
   const cellCenterPx = (cell) => (cell + 0.5) * FRET_HEIGHT;
+  // Position zone is shown while choosing a position (P) and for 1s after.
+  const [zoneVisible, setZoneVisible] = useState(false);
+  useEffect(() => {
+    if (positionMode) { setZoneVisible(true); return; }
+    const t = setTimeout(() => setZoneVisible(false), 1000);
+    return () => clearTimeout(t);
+  }, [positionMode, position]);
+  // Shift = selecting: hide the hover ghost note while it is held.
+  const marqueeGestureRef = useRef(false);
+  const pressedHereRef = useRef(false); // the current click began on the fretboard
+  const [shiftHeld, setShiftHeld] = useState(false);
+  useEffect(() => {
+    const sync = (e) => setShiftHeld(e.shiftKey);
+    const clear = () => setShiftHeld(false);
+    window.addEventListener('keydown', sync);
+    window.addEventListener('keyup', sync);
+    window.addEventListener('mousemove', sync);
+    window.addEventListener('blur', clear);
+    return () => {
+      window.removeEventListener('keydown', sync);
+      window.removeEventListener('keyup', sync);
+      window.removeEventListener('mousemove', sync);
+      window.removeEventListener('blur', clear);
+    };
+  }, []);
   const containerRef = useRef(null);
   const scrollRef = useRef(null);
+  // Width of the fretboard in px, kept up to date so the gutters can stay a fixed size.
+  const [boxW, setBoxW] = useState(350);
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!el) return undefined;
+    const measure = () => setBoxW(prev => (Math.abs(prev - el.clientWidth) > 0.5 && el.clientWidth > 0 ? el.clientWidth : prev));
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const rightGutterPx = showFretNumbers ? RIGHT_GUTTER_PX : RIGHT_GUTTER_NO_NUMBERS_PX;
+  const PADDING_LEFT = (LEFT_GUTTER_PX / boxW) * 100;
+  const PADDING_RIGHT = (rightGutterPx / boxW) * 100;
   const [hover, setHover] = useState(null);
   const lastPreviewRef = useRef(null);
   const [dragNote, setDragNote] = useState(null); // { stringIndex, fret } of note being dragged
@@ -59,22 +157,33 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
 
   useEffect(() => {
     const handleKeyDown = (e) => {
-      if (e.target.tagName === 'INPUT') return;
+      if (e.target.tagName === 'INPUT' || e.repeat) return;
       const hk = hotkeysRef.current;
-      if (matchesHotkey(e, hk.durationMode)) { setDurationMode(m => !m); setMoveMode(false); setAdjacentMode(false); }
-      if (matchesHotkey(e, hk.moveMode)) { setMoveMode(m => !m); setDurationMode(false); setAdjacentMode(false); }
+      // Duration and Move work while the key is held (like a modifier): they end when it is let go.
+      if (matchesHotkey(e, hk.durationMode)) { setDurationMode(true); setMoveMode(false); setAdjacentMode(false); }
+      if (matchesHotkey(e, hk.moveMode)) { setMoveMode(true); setDurationMode(false); setAdjacentMode(false); }
       if (matchesHotkey(e, hk.adjacentMode)) { setAdjacentMode(m => !m); setDurationMode(false); setMoveMode(false); }
       if (matchesHotkey(e, hk.escape)) {
-        console.info('[fretboard] esc → clearing modes (duration/move/adjacent/fingering)');
+        console.info('[fretboard] esc → clearing modes (duration/move/adjacent)');
         setDurationMode(false);
         setMoveMode(false);
         setAdjacentMode(false);
-        onExitFingeringMode?.();
       }
     };
+    const handleKeyUp = (e) => {
+      const hk = hotkeysRef.current;
+      const k = (e.key || '').toLowerCase();
+      if (hk.durationMode && k === hk.durationMode.key.toLowerCase()) setDurationMode(false);
+      if (hk.moveMode && k === hk.moveMode.key.toLowerCase()) setMoveMode(false);
+    };
+    const releaseAll = () => { setDurationMode(false); setMoveMode(false); };
     window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', releaseAll);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', releaseAll);
     };
   }, []);
 
@@ -84,8 +193,8 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
     const y = e.clientY - rect.top;
     const w = rect.width;
 
-    const leftPx = w * PADDING_LEFT / 100;
-    const rightPx = w * PADDING_RIGHT / 100;
+    const leftPx = LEFT_GUTTER_PX;
+    const rightPx = rightGutterPx;
     const usableW = w - leftPx - rightPx;
     const stringSpacing = usableW / (NUM_STRINGS - 1);
 
@@ -97,7 +206,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
     }
 
     return { stringIndex, fret };
-  }, [FRET_HEIGHT]);
+  }, [FRET_HEIGHT, rightGutterPx]);
 
   const handleMouseMove = useCallback((e) => {
     const pos = getStringAndFret(e);
@@ -109,7 +218,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
       const key = `${pos.stringIndex}_${pos.fret}`;
       if (lastPreviewRef.current !== key) {
         lastPreviewRef.current = key;
-        playNote(pos.stringIndex, pos.fret, 0.15, hoverVolume);
+        playNote(pos.stringIndex, pos.fret, 0.15, hoverVolume, previewRef.current.inst, previewRef.current.vol);
       }
     } else {
       lastPreviewRef.current = null;
@@ -127,6 +236,25 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
     }
   }, [getStringAndFret, durationMode, moveMode]);
 
+  // Indices of the notes sounding at the playhead on a given string/fret.
+  const notesAtCell = useCallback((stringIndex, fret) => {
+    const out = [];
+    notes.forEach((n, i) => {
+      if (n.stringIndex === stringIndex && n.fret === fret &&
+          selectedBeat >= n.beat && selectedBeat < n.beat + (n.duration || 1)) out.push(i);
+    });
+    return out;
+  }, [notes, selectedBeat]);
+
+  // With the fade on, FadeLayer draws what is playing; the older always-on glow is for "Off".
+  const fadeOn = playing && noteFadeFactor > 0;
+  const shownPlaying = fadeOn ? [] : playingNotes;
+  // Settings > Fretboard: open strings can be shown as a string glow only, without the note dot
+  const dotOk = (n) => openDots || n.fret > 0;
+  const dotActive = openDots ? activeNotes : activeNotes.filter(dotOk);
+  const dotExtra = openDots ? selectedExtraNotes : selectedExtraNotes.filter(dotOk);
+  const dotPlaying = openDots ? shownPlaying : shownPlaying.filter(dotOk);
+
   const handleMouseDown = useCallback((e) => {
     const result = getStringAndFret(e);
     if (!result) return;
@@ -141,16 +269,19 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
       if (!container) return;
       const rect = container.getBoundingClientRect();
       const startX = e.clientX - rect.left;
-      const startY = e.clientY - rect.top + (scrollRef.current?.scrollTop || 0);
+      // containerRef is the scrolled element itself, so its rect already includes the scroll offset
+      const startY = e.clientY - rect.top;
       fretMarqueeRef.current = { startX, startY, didMove: false };
+      marqueeGestureRef.current = true; // swallow this gesture's mouseup even if Shift is released first
       
       // Capture current selection so shift-drag accumulates instead of replacing
       const initialSelection = selectedNotes.size > 0 ? new Set(selectedNotes) : new Set();
     
       const handleMarqueeMove = (moveE) => {
         if (!fretMarqueeRef.current) return;
-        const mx = moveE.clientX - rect.left;
-        const my = moveE.clientY - rect.top + (scrollRef.current?.scrollTop || 0);
+        const liveRect = container.getBoundingClientRect(); // re-read: the fretboard may scroll mid-drag
+        const mx = moveE.clientX - liveRect.left;
+        const my = moveE.clientY - liveRect.top;
         const dx = mx - fretMarqueeRef.current.startX;
         const dy = my - fretMarqueeRef.current.startY;
         if (!fretMarqueeRef.current.didMove && Math.abs(dx) < 5 && Math.abs(dy) < 5) return;
@@ -164,8 +295,8 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
     
         const selected = new Set();
         const containerW = container.clientWidth;
-        const usableW = containerW * (100 - PADDING_LEFT - PADDING_RIGHT) / 100;
-        const leftPx = containerW * PADDING_LEFT / 100;
+        const usableW = containerW - LEFT_GUTTER_PX - rightGutterPx;
+        const leftPx = LEFT_GUTTER_PX;
         activeNotes.forEach(note => {
           const noteX = leftPx + (note.stringIndex / (NUM_STRINGS - 1)) * usableW;
           const noteY = cellCenterPx(note.fret);
@@ -185,7 +316,21 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
       };
 
       const handleMarqueeUp = () => {
+        const moved = fretMarqueeRef.current?.didMove;
         fretMarqueeRef.current = null;
+        if (!moved) {
+          // Shift+click without dragging: toggle the note under the cursor.
+          const hit = notesAtCell(result.stringIndex, result.fret);
+          if (hit.length) {
+            setSelectedNotes(prev => {
+              const next = new Set(prev);
+              const allIn = hit.every(i => next.has(i));
+              hit.forEach(i => (allIn ? next.delete(i) : next.add(i)));
+              return next;
+            });
+          }
+        }
+        setTimeout(() => { marqueeGestureRef.current = false; }, 0);
         setFretMarquee(null);
         window.removeEventListener('mousemove', handleMarqueeMove);
         window.removeEventListener('mouseup', handleMarqueeUp);
@@ -216,6 +361,12 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
 
         saveSnapshot();
         const isFree = freeMode;
+        // Several notes selected and the clicked one is among them: edit them all together.
+        const groupHit = (selectedNotes && selectedNotes.size > 1) ? notesAtCell(result.stringIndex, result.fret).find(i => selectedNotes.has(i)) : undefined;
+        const group = (groupHit != null && onGroupEdit)
+          ? [...selectedNotes].filter(i => notes[i]).map(i => ({ i, beat: notes[i].beat, duration: notes[i].duration || 1 }))
+          : null;
+        const anchorG = group ? group.find(g => g.i === groupHit) : null;
 
         let lastMouseX = e.clientX;
         const runDurationMove = () => {
@@ -224,6 +375,18 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
           const scrollDelta = (timelineBodyRef?.current?.scrollLeft ?? 0) - d.startScrollX;
           const dx = (lastMouseX - d.startX) + scrollDelta;
           const dBeats = dx / CELL_WIDTH;
+          if (group) {
+            const snapD = isFree ? dBeats : Math.round(dBeats / snapUnit) * snapUnit;
+            const patches = new Map();
+            group.forEach(g => patches.set(g.i, { duration: Math.max(isFree ? 0.1 : snapUnit, Math.min(totalBeats - g.beat, g.duration + snapD)) }));
+            const nd = patches.get(anchorG.i).duration;
+            setDurationDrag({ stringIndex: d.stringIndex, fret: d.fret, duration: nd });
+            d.duration = nd;
+            onGroupEdit(patches);
+            const tailG = beatToClientX(d.noteBeat + nd);
+            if (tailG) timelineAutoPan.update(tailG.clientX, tailG.safeY);
+            return;
+          }
           const rawDuration = d.startDuration + dBeats;
           const snap = snapUnit;
           const newDuration = isFree
@@ -295,6 +458,12 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         });
         saveSnapshot();
         const isFree = freeMode;
+        // Several notes selected and the clicked one is among them: edit them all together.
+        const groupHit = (selectedNotes && selectedNotes.size > 1) ? notesAtCell(result.stringIndex, result.fret).find(i => selectedNotes.has(i)) : undefined;
+        const group = (groupHit != null && onGroupEdit)
+          ? [...selectedNotes].filter(i => notes[i]).map(i => ({ i, beat: notes[i].beat, duration: notes[i].duration || 1 }))
+          : null;
+        const anchorG = group ? group.find(g => g.i === groupHit) : null;
 
         let lastMouseX = e.clientX;
         const runMoveMove = () => {
@@ -303,6 +472,24 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
           const scrollDelta = (timelineBodyRef?.current?.scrollLeft ?? 0) - d.startScrollX;
           const dx = (lastMouseX - d.startX) + scrollDelta;
           const dBeats = dx / CELL_WIDTH;
+          if (group) {
+            let delta = isFree ? dBeats : Math.round(dBeats / snapUnit) * snapUnit;
+            const lo = Math.max(...group.map(g => -g.beat));
+            const hi = Math.min(...group.map(g => totalBeats - g.duration - g.beat));
+            delta = Math.max(lo, Math.min(Math.max(lo, hi), delta));
+            const newAnchor = anchorG.beat + delta;
+            if (newAnchor !== d.currentBeat) {
+              const patches = new Map();
+              group.forEach(g => patches.set(g.i, { beat: g.beat + delta }));
+              onGroupEdit(patches);
+              d.currentBeat = newAnchor;
+              setMoveDrag({ stringIndex: d.stringIndex, fret: d.fret, beat: newAnchor });
+              if (setSelectedBeat) setSelectedBeat(newAnchor);
+            }
+            const edgeG = beatToClientX(dx >= 0 ? d.currentBeat + (d.noteDuration || 1) : d.currentBeat);
+            if (edgeG) timelineAutoPan.update(edgeG.clientX, edgeG.safeY);
+            return;
+          }
           const rawBeat = d.startBeat + dBeats;
           const snap = snapUnit;
           const newBeat = isFree
@@ -352,16 +539,17 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
       setDragNote(result);
       e.preventDefault();
     }
-  }, [getStringAndFret, activeNotes, durationMode, moveMode, adjacentMode, freeMode, onDurationChange, onBeatChange, fingeringMode, notes, selectedBeat, selectedNotes, setSelectedNotes]);
+  }, [getStringAndFret, activeNotes, durationMode, moveMode, adjacentMode, freeMode, onDurationChange, onBeatChange, onGroupEdit, totalBeats, snapUnit, notes, selectedBeat, selectedNotes, setSelectedNotes, notesAtCell, rightGutterPx]);
 
   const handleMouseUp = useCallback((e) => {
+    if (marqueeGestureRef.current) { marqueeGestureRef.current = false; return; }
     // Block all other interactions in modifier modes (except adjacent)
     if (durationMode || moveMode) return;
 
     if (!adjacentMode && dragStartRef.current && didDragRef.current) {
       const pos = getStringAndFret(e);
       if (pos) {
-        playNote(pos.stringIndex, pos.fret);
+        playNote(pos.stringIndex, pos.fret, 0.5, 0.8, previewRef.current.inst, previewRef.current.vol);
         onMoveNote(dragStartRef.current.stringIndex, dragStartRef.current.fret, pos.stringIndex, pos.fret);
       }
       dragStartRef.current = null;
@@ -376,31 +564,17 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
 
     const result = getStringAndFret(e);
     if (result) {
-      playNote(result.stringIndex, result.fret);
-      if (fingeringMode) {
-        // In fingering mode, clicking toggles selection of matching notes at current beat
-        const matchingIndices = [];
-        notes.forEach((n, i) => {
-          if (n.stringIndex === result.stringIndex && n.fret === result.fret &&
-              selectedBeat >= n.beat && selectedBeat < n.beat + (n.duration || 1)) {
-            matchingIndices.push(i);
-          }
-        });
-        if (matchingIndices.length > 0) {
-          setSelectedNotes(prev => {
-            const next = new Set(prev);
-            matchingIndices.forEach(i => {
-              if (next.has(i)) next.delete(i);
-              else next.add(i);
-            });
-            return next;
-          });
-        }
-        return;
-      }
+      playNote(result.stringIndex, result.fret, 0.5, 0.8, previewRef.current.inst, previewRef.current.vol);
       if (adjacentMode) {
         onAdjacentClick(result.stringIndex, result.fret, e.ctrlKey || e.metaKey);
       } else {
+        // Like the timeline: clicking an existing note selects it (replacing any previous
+        // selection); clicking an empty spot inputs a note, which clears the selection.
+        const hit = notesAtCell(result.stringIndex, result.fret);
+        if (hit.length) {
+          setSelectedNotes(new Set(hit));
+          return;
+        }
         onNoteClick(result.stringIndex, result.fret, e.ctrlKey || e.metaKey);
       }
       const fret = result.fret;
@@ -415,13 +589,14 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         setPosition(newPos);
       }
     }
-  }, [getStringAndFret, onNoteClick, onAdjacentClick, onMoveNote, durationMode, adjacentMode, moveMode, fingeringMode, notes, selectedBeat, setSelectedNotes, position, setPosition, fretboardAutoForward]);
+  }, [getStringAndFret, onNoteClick, onAdjacentClick, onMoveNote, durationMode, adjacentMode, moveMode, notes, selectedBeat, setSelectedNotes, position, setPosition, fretboardAutoForward, notesAtCell]);
 
 
   // Auto-scroll fretboard to show hovered note (from piano roll — only when local hover is null)
   useEffect(() => {
     if (!(autoScroll?.onHover ?? true)) return;
     if (!hoveredNote || !scrollRef.current || hover) return;
+    if (!openScroll && hoveredNote.fret === 0) return;
     const noteTop = cellTopPx(hoveredNote.fret);
     const noteBottom = noteTop + FRET_HEIGHT;
     const container = scrollRef.current;
@@ -433,14 +608,15 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
     } else if (noteBottom > viewBottom) {
       container.scrollTo({ top: noteBottom - container.clientHeight + 20, behavior: 'smooth' });
     }
-  }, [hoveredNote, hover, autoScroll]);
+  }, [hoveredNote, hover, autoScroll, openScroll]);
 
   // Auto-scroll fretboard to show playing notes during playback
   useEffect(() => {
     if (!(autoScroll?.onPlayback ?? true)) return;
-    if (!playingNotes.length || !scrollRef.current) return;
+    const scrollNotes = openScroll ? playingNotes : playingNotes.filter(n => n.fret > 0);
+    if (!scrollNotes.length || !scrollRef.current) return;
     let minFret = Infinity, maxFret = -Infinity;
-    for (const n of playingNotes) {
+    for (const n of scrollNotes) {
       if (n.fret < minFret) minFret = n.fret;
       if (n.fret > maxFret) maxFret = n.fret;
     }
@@ -454,7 +630,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
       const center = (regionTop + regionBottom) / 2;
       container.scrollTo({ top: center - container.clientHeight / 2, behavior: 'smooth' });
     }
-  }, [playingNotes, autoScroll]);
+  }, [playingNotes, autoScroll, openScroll]);
 
 
   // Ctrl+scroll zoom on fretboard
@@ -477,15 +653,17 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
     return () => document.removeEventListener('wheel', handleWheel);
   }, [setFretboardZoom]);
 
-  const noteName = hover ? getNoteName(hover.stringIndex, hover.fret) : null;
+  const noteName = hover ? getNoteLabel(hover.stringIndex, hover.fret) : null;
 
   return (
     <div className="fretboard-container">
       <div className="fretboard-note-box">
-        {durationMode ? <span style={{ color: '#3498db' }}>Duration Mode ({hotkeys ? formatHotkey(hotkeys.durationMode) : 'L'})</span>
-          : moveMode ? <span style={{ color: '#e67e22' }}>Move Mode ({hotkeys ? formatHotkey(hotkeys.moveMode) : 'M'})</span>
+        {positionMode ? <span style={{ color: 'var(--accent-hi)' }}>Select position</span>
+          : durationMode ? <span style={{ color: 'var(--accent-hi)' }}>Duration Mode ({hotkeys ? formatHotkey(hotkeys.durationMode) : 'L'})</span>
+          : moveMode ? <span style={{ color: 'var(--amber)' }}>Move Mode ({hotkeys ? formatHotkey(hotkeys.moveMode) : 'M'})</span>
           : adjacentMode ? <span style={{ color: '#2ecc71' }}>Adjacent Mode ({hotkeys ? formatHotkey(hotkeys.adjacentMode) : 'A'})</span>
           : noteName || '\u00A0'}
+                  <span className="fretboard-roman-badge" title="Position (roman)"><small>POS:</small> {positionMode ? (positionModeValue != null ? positionModeValue : position) : ['O','I','II','III','IV','V','VI','VII','VIII','IX','X','XI','XII','XIII','XIV','XV','XVI','XVII','XVIII','XIX','XX','XXI','XXII','XXIII','XXIV'][Math.min(position, 24)]}</span>
       </div>
       <div
         className="fretboard-scroll"
@@ -501,7 +679,10 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         onMouseMove={handleMouseMove}
         onMouseDown={(e) => {
           if (e.button !== 0) return;
-          if (!durationMode && !moveMode && !adjacentMode && !fingeringMode && setPlayheadPreview && !playing) {
+          pressedHereRef.current = true;
+          const clearPressed = () => { setTimeout(() => { pressedHereRef.current = false; }, 0); window.removeEventListener('mouseup', clearPressed, true); };
+          window.addEventListener('mouseup', clearPressed, true);
+          if (!durationMode && !moveMode && !adjacentMode && setPlayheadPreview && !playing) {
             setPlayheadPreview(true);
           }
           handleMouseDown(e);
@@ -511,6 +692,8 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
           if (setPlayheadPreview) {
             setPlayheadPreview(false);
           }
+          // A drag that began elsewhere (e.g. on the timeline) must not enter a note here.
+          if (!pressedHereRef.current) return;
           handleMouseUp(e);
         }}
         onContextMenu={(e) => {
@@ -523,7 +706,13 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
             n.stringIndex === pos.stringIndex && n.fret === pos.fret &&
             selectedBeat >= n.beat && selectedBeat < n.beat + (n.duration || 1)
           );
-          if (idx >= 0) onDeleteNote(idx);
+          if (idx < 0) return;
+          // Right-clicking a selected note erases the whole selection; otherwise just this note.
+          if (selectedNotes && selectedNotes.has(idx) && selectedNotes.size > 1 && onDeleteNotes) {
+            onDeleteNotes([...selectedNotes]);
+          } else {
+            onDeleteNote(idx);
+          }
         }}
         onMouseLeave={() => { setHover(null); setHoveredNote(null); if (!durationDragRef.current && !moveDragRef.current) { dragStartRef.current = null; didDragRef.current = false; setDragNote(null); } }}
       >
@@ -536,6 +725,31 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
           height: FRET_HEIGHT,
           background: '#1a1a1a',
           borderBottom: 'none',
+        }} />
+        {/* Position readout in the blank area above fret zero: numeral left, prompt middle, typed value right */}
+        <div style={{
+          position: 'absolute', left: 0, right: 0, top: 0, height: FRET_HEIGHT, pointerEvents: 'none', zIndex: 3,
+          display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 8px', fontSize: 10,
+          color: 'var(--soft)',
+        }}>
+          <span />
+          <span />
+          <span />
+        </div>
+
+        {/* Position window highlight: frets [position, position+4] */}
+        <div style={{
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          top: cellTopPx(position),
+          height: cellTopPx(Math.min(position + 5, NUM_FRETS + 1)) - cellTopPx(position),
+          border: '3px dashed var(--fg)',
+          borderRadius: 3,
+          boxSizing: 'border-box',
+          opacity: zoneVisible ? 1 : 0,
+          transition: 'opacity 250ms var(--ease)',
+          pointerEvents: 'none',
         }} />
 
         {/* Nut - horizontal line between fret 0 and fret 1 */}
@@ -568,11 +782,11 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
           const top = cellCenterPx(fret);
           return isDouble ? (
             <div key={`dot-${fret}`}>
-              <div className="fret-dot" style={{ left: '3%', top: top - 5 }} />
-              <div className="fret-dot" style={{ left: '3%', top: top + 5 }} />
+              <div className="fret-dot" style={{ left: 16, top: top - 5 }} />
+              <div className="fret-dot" style={{ left: 16, top: top + 5 }} />
             </div>
           ) : (
-            <div key={`dot-${fret}`} className="fret-dot" style={{ left: '3%', top }} />
+            <div key={`dot-${fret}`} className="fret-dot" style={{ left: 16, top }} />
           );
         })}
 
@@ -609,20 +823,66 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
           );
         })}
 
-        {/* Fret numbers on the right */}
-        {Array.from({ length: TOTAL_CELLS }, (_, fret) => (
-          <div key={`fnum-${fret}`} style={{
-            position: 'absolute',
-            right: 10,
-            top: cellCenterPx(fret),
-            fontSize: 13,
-            color: '#ccc',
-            transform: 'translateY(-50%)',
-            pointerEvents: 'none',
-          }}>
-            {fret}
-          </div>
-        ))}
+        {/* An open string that is sounding (note at the playhead, or playing) glows in its scheme color */}
+        {(() => {
+          const open = new Map();
+          selectedExtraNotes.forEach(n => { if (n.fret === 0) open.set(n.stringIndex, { note: n, live: false }); });
+          activeNotes.forEach(n => { if (n.fret === 0) open.set(n.stringIndex, { note: n, live: false }); });
+          shownPlaying.forEach(n => { if (n.fret === 0) open.set(n.stringIndex, { note: n, live: true }); });
+          const nutTop = cellTopPx(1);
+          return [...open.entries()].map(([si, { note, live }]) => {
+            const color = getNoteColor(note);
+            const left = `${PADDING_LEFT + (si / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}%`;
+            const thickness = NUM_STRINGS - si;
+            const glow = live ? `0 0 16px 5px ${color}` : `0 0 10px 3px ${color}`;
+            return (
+              <div key={`open-glow-${si}`} style={{ pointerEvents: 'none' }}>
+                <div style={{
+                  position: 'absolute', left, top: 0, height: nutTop, width: Math.max(3, thickness * 1.2),
+                  background: color, boxShadow: glow, transform: 'translateX(-50%)', borderRadius: 2,
+                  opacity: live ? 1 : 0.9, zIndex: 2,
+                }} />
+                <div style={{
+                  position: 'absolute', left, top: nutTop, bottom: 0, width: Math.max(1.5, thickness * 0.5),
+                  background: color, boxShadow: glow, transform: 'translateX(-50%)',
+                  opacity: live ? 1 : 0.9, zIndex: 2,
+                }} />
+              </div>
+            );
+          });
+        })()}
+
+        {/* Fret numbers on the right (Settings > Fretboard) */}
+        {showFretNumbers && (() => {
+          const shownPos = positionMode && positionModeValue != null ? positionModeValue : position;
+          const last = Math.min(shownPos + 4, TOTAL_CELLS - 1);
+          return (
+            <>
+              {highlightPosition && (
+                <div style={{
+                  position: 'absolute', right: 3, width: 36,
+                  top: cellTopPx(shownPos) + 2, height: cellTopPx(last + 1) - cellTopPx(shownPos) - 4,
+                  border: '1.5px solid var(--accent)', background: 'var(--accent-soft)', borderRadius: 8,
+                  pointerEvents: 'none', transition: 'top 150ms var(--ease), height 150ms var(--ease)',
+                }} />
+              )}
+              {Array.from({ length: TOTAL_CELLS }, (_, fret) => {
+                const inPos = highlightPosition && fret >= shownPos && fret <= last;
+                return (
+                  <div key={`fnum-${fret}`} style={{
+                    position: 'absolute', right: 3, width: 36, top: cellCenterPx(fret), textAlign: 'center',
+                    padding: '1px 0', boxSizing: 'border-box', fontSize: 13, fontWeight: inPos ? 700 : 400,
+                    color: inPos ? 'var(--accent-hi)' : 'var(--soft)',
+                    transform: 'translateY(-50%)', pointerEvents: 'none',
+                    transition: 'color 150ms var(--ease)',
+                  }}>
+                    {fret}
+                  </div>
+                );
+              })}
+            </>
+          );
+        })()}
 
         {/* Background track notes (white, dimmed) */}
         {backgroundActiveNotes.map((note, i) => (
@@ -633,8 +893,8 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
             width: 32,
             height: 12,
             borderRadius: 6,
-            background: '#fff',
-            opacity: note._trackOpacity ?? 0.2,
+            background: note._phantom ? '#8a8a8a' : '#fff',
+            opacity: note._trackOpacity ?? (note._phantom ? 0.5 : 0.2),
             transform: 'translate(-50%, -50%) rotate(-50deg)',
             pointerEvents: 'none',
             zIndex: 4,
@@ -642,7 +902,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         ))}
 
         {/* Active notes glow blur */}
-        {activeNotes.map((note, i) => {
+        {dotActive.map((note, i) => {
           const isDragging = dragStartRef.current &&
             note.stringIndex === dragStartRef.current.stringIndex &&
             note.fret === dragStartRef.current.fret;
@@ -667,12 +927,12 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         })}
 
         {/* Active notes at current beat */}
-        {activeNotes.map((note, i) => {
+        {dotActive.map((note, i) => {
           const isDragging = dragStartRef.current &&
             note.stringIndex === dragStartRef.current.stringIndex &&
             note.fret === dragStartRef.current.fret;
           if (isDragging) return null;
-          const isPlaying = playingNotes.some(
+          const isPlaying = shownPlaying.some(
             p => p.stringIndex === note.stringIndex && p.fret === note.fret
           );
           const color = getNoteColor(note.stringIndex, note.fret);
@@ -693,8 +953,30 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
           );
         })}
 
+        {/* Selected notes that are not at the playhead (setting: Fretboard > Selection); solid outline like the ones at the playhead */}
+        {dotExtra.map((note, i) => {
+          const color = getNoteColor(note);
+          const left = `${PADDING_LEFT + (note.stringIndex / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}%`;
+          return (
+            <div key={`selx-${i}`} style={{ pointerEvents: 'none' }}>
+              <div style={{
+                position: 'absolute', left, top: cellCenterPx(note.fret), width: 34, height: 16, borderRadius: 8,
+                background: '#000', transform: 'translate(-50%, -50%) rotate(-50deg)', zIndex: 2,
+              }} />
+              <div style={{
+                position: 'absolute', left, top: cellCenterPx(note.fret), width: 32, height: 12, borderRadius: 6,
+                background: color, opacity: 0.85, transform: 'translate(-50%, -50%) rotate(-50deg)', zIndex: 6,
+              }} />
+              <div style={{
+                position: 'absolute', left, top: cellCenterPx(note.fret), width: 38, height: 18, borderRadius: 8,
+                border: '2px solid #fff', background: 'transparent', transform: 'translate(-50%, -50%) rotate(-50deg)', zIndex: 8,
+              }} />
+            </div>
+          );
+        })}
+
         {/* Selection outlines */}
-        {selectedNotes && selectedNotes.size > 0 && activeNotes.map((note, i) => {
+        {selectedNotes && selectedNotes.size > 0 && dotActive.map((note, i) => {
           const noteIdx = notes.findIndex(n =>
             n.stringIndex === note.stringIndex && n.fret === note.fret &&
             selectedBeat >= n.beat && selectedBeat < n.beat + (n.duration || 1)
@@ -775,7 +1057,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
                 <circle
                   cx={size / 2} cy={size / 2} r={radius}
                   fill="rgba(0,0,0,0.85)"
-                  stroke="#444"
+                  stroke="#2c2c31"
                   strokeWidth={strokeWidth}
                 />
                 <circle
@@ -812,7 +1094,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
             left: `calc(${PADDING_LEFT + (hover.stringIndex / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}% + 18px)`,
             top: cellCenterPx(hover.fret) - 8,
             fontSize: 10,
-            color: '#aaa',
+            color: 'var(--soft)',
             pointerEvents: 'none',
             zIndex: 12,
             whiteSpace: 'nowrap',
@@ -823,7 +1105,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
 
         {/* Move drag indicator - circular gauge */}
         {moveDrag && (() => {
-          const color = '#e67e22';
+          const color = '#e6a15b';
           const beat = moveDrag.beat;
           const bar = Math.floor(beat / SUBDIVISIONS) + 1;
           const beatInBar = freeMode ? (beat % SUBDIVISIONS + 1).toFixed(1) : (beat % SUBDIVISIONS) + 1;
@@ -847,7 +1129,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
                 <circle
                   cx={size / 2} cy={size / 2} r={radius}
                   fill="rgba(0,0,0,0.85)"
-                  stroke="#444"
+                  stroke="#2c2c31"
                   strokeWidth={strokeWidth}
                 />
                 <circle
@@ -884,7 +1166,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
             left: `calc(${PADDING_LEFT + (hover.stringIndex / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}% + 18px)`,
             top: cellCenterPx(hover.fret) - 8,
             fontSize: 10,
-            color: '#aaa',
+            color: 'var(--soft)',
             pointerEvents: 'none',
             zIndex: 12,
             whiteSpace: 'nowrap',
@@ -894,7 +1176,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         )}
 
         {/* Solid mask behind playing notes to hide string lines */}
-        {playingNotes.map((note, i) => (
+        {dotPlaying.map((note, i) => (
           <div key={`mask-${i}`} style={{
             position: 'absolute',
             left: `${PADDING_LEFT + (note.stringIndex / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}%`,
@@ -910,7 +1192,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         ))}
 
         {/* Solid mask behind active notes to hide string lines */}
-        {activeNotes.map((note, i) => {
+        {dotActive.map((note, i) => {
           const isDragging = dragStartRef.current &&
             note.stringIndex === dragStartRef.current.stringIndex &&
             note.fret === dragStartRef.current.fret;
@@ -932,7 +1214,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         })}
 
         {/* Playing notes glow background */}
-        {playingNotes.map((note, i) => {
+        {dotPlaying.map((note, i) => {
           const color = getNoteColor(note.stringIndex, note.fret);
           return (
             <div key={`glow-${i}`} style={{
@@ -953,7 +1235,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         })}
 
         {/* Playing notes not on the selected beat */}
-        {playingNotes
+        {dotPlaying
           .filter(p => !activeNotes.some(a => a.stringIndex === p.stringIndex && a.fret === p.fret))
           .map((note, i) => (
             <div key={`playing-${i}`} style={{
@@ -970,6 +1252,19 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
               zIndex: 6,
             }} />
           ))}
+
+        <FadeLayer
+          notes={notes}
+          playing={fadeOn}
+          playheadBeatRef={playheadBeatRef}
+          tempoMap={tempoMap}
+          factor={noteFadeFactor}
+          getNoteColor={getNoteColor}
+          cellCenterPx={cellCenterPx}
+          PADDING_LEFT={PADDING_LEFT}
+          PADDING_RIGHT={PADDING_RIGHT}
+          openDots={openDots}
+        />
 
         {/* Drag preview note */}
         {dragNote && dragStartRef.current && (
@@ -989,7 +1284,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         )}
 
         {/* Hover indicator - pill in center of cell */}
-        {(hoverPill?.fretboard ?? true) && hover && !durationMode && !moveMode && (
+        {(hoverPill?.fretboard ?? true) && hover && !shiftHeld && !durationMode && !moveMode && (
           <div style={{
             position: 'absolute',
             left: `${PADDING_LEFT + (hover.stringIndex / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}%`,
@@ -1006,7 +1301,7 @@ export default function Fretboard({ onNoteClick, onAdjacentClick, onMoveNote, on
         )}
 
         {/* External hover highlight (from piano roll) */}
-        {(hoverPill?.pianoRoll ?? true) && !hover && hoveredNote && hoveredNote.fret >= 0 && hoveredNote.fret < TOTAL_CELLS && (
+        {(hoverPill?.pianoRoll ?? true) && !hover && !durationMode && !moveMode && hoveredNote && hoveredNote.fret >= 0 && hoveredNote.fret < TOTAL_CELLS && (
           <div style={{
             position: 'absolute',
             left: `${PADDING_LEFT + (hoveredNote.stringIndex / (NUM_STRINGS - 1)) * (100 - PADDING_LEFT - PADDING_RIGHT)}%`,
